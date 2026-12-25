@@ -37,10 +37,7 @@
 # One constant per distinct preset field value.
 # ================================================================
 # size values (non-integer)
-# prani:real-source
 #ifdef PRANI_F32
-#ifdef PRANI_F32
-
 var PR_P_1_4  = 0x3FB33333;           # 1.4  Alpha Wolf size
 var PR_P_0_4  = 0x3ECCCCCD;           # 0.4  Wolf Pup / Kitten size
 var PR_P_1_3  = 0x3FA66666;           # 1.3  Male Lion / Raven size
@@ -97,8 +94,10 @@ struct VoicePreset {
 # What it refuses (2.2.0, 2.2.1): a null name, an unknown species tag and a NaN in
 # any number, each with PRANI_ERR_INVALID_SPECIES. A finite out-of-range number is
 # stored clamped to the builders' rails (audit A4), so preset_build makes the same
-# voice it always did and preset_to_json writes what preset_from_json_str (below)
+# voice it always did and preset_to_json writes numbers preset_from_json_str (below)
 # accepts. That decoder ranges every field of an untrusted document on top.
+# The name is not checked. JSON text is UTF-8, so a preset has to have a UTF-8 name for
+# its document to read back.
 #must_use
 fn preset_make(name, species, size, f0_offset, breathiness) {
     # 2.2.0: the constructor refuses what the builder chain in preset_build would
@@ -115,9 +114,9 @@ fn preset_make(name, species, size, f0_offset, breathiness) {
     if (name == 0) { return PRANI_ERR_INVALID_SPECIES; }
     # 2.2.1 (audit A4): store what preset_build would clamp each field to, with the
     # builders' own rails. The built voice is the same as before; what changes is
-    # that preset_to_json now writes values preset_from_json_str accepts, so prani's
-    # own output always reads back. A size of 20 used to be stored as 20, built as
-    # 10, and refused when its own JSON came back.
+    # that preset_to_json now writes values preset_from_json_str accepts, so no number
+    # keeps a preset's document from reading back. A size of 20 used to be stored as
+    # 20, built as 10, and refused when its own JSON came back.
     var row[128];
     var sp = species_params_into(&row, species);
     var span = pr_sub(SpeciesParams_f0_max(sp), SpeciesParams_f0_min(sp));
@@ -131,55 +130,16 @@ fn preset_make(name, species, size, f0_offset, breathiness) {
     return self;
 }
 
-# preset_json_add_cstr(sb, p) -- the NUL-terminated `p` as a quoted JSON string
-# (RFC 8259, section 7): `"` and `\` escaped, \b \f \n \r \t named, any other control
-# byte as \u00XX, everything else verbatim. These are the bytes the stdlib's
-# str_builder_add_json_cstr writes, built from str_builder_putc alone, because that
-# function is newer than cyrius 6.7.2, the floor a consumer may build prani on.
-# prani never passes 0 (preset_make refuses a null name).
-fn preset_json_add_cstr(sb, p) {
-    str_builder_putc(sb, 34);
-    var n = strlen(p);
-    var i = 0;
-    while (i < n) {
-        var c = load8(p + i);
-        var esc = 0;
-        if (c == 34) { esc = 34; }
-        if (c == 92) { esc = 92; }
-        if (c == 8) { esc = 98; }
-        if (c == 12) { esc = 102; }
-        if (c == 10) { esc = 110; }
-        if (c == 13) { esc = 114; }
-        if (c == 9) { esc = 116; }
-        if (esc != 0) {
-            str_builder_putc(sb, 92);
-            str_builder_putc(sb, esc);
-        } elif (c < 32) {
-            str_builder_add_cstr(sb, "\\u00");
-            str_builder_putc(sb, preset_hex_digit((c >> 4) & 15));
-            str_builder_putc(sb, preset_hex_digit(c & 15));
-        } else {
-            str_builder_putc(sb, c);
-        }
-        i = i + 1;
-    }
-    str_builder_putc(sb, 34);
-    return 0;
-}
-
-# preset_hex_digit(d) -- the lowercase hex character for 0 <= d < 16.
-fn preset_hex_digit(d) {
-    if (d < 10) { return 48 + d; }
-    return 87 + d;
-}
-
 # VoicePreset serde -- restores the Rust `#[derive(Serialize, Deserialize)]`.
 # Built manually with str_builder (proven path) and read with bayan's parser
 # (the garjan voice_pool pattern). The f64 fields (size/f0_offset/breathiness)
 # are emitted as their exact i64 BIT PATTERNS (str_builder_add_int) so they
 # roundtrip LOSSLESS — the derive/value-tree float writers are 6-digit lossy.
-# `name` is a plain display string with no JSON-special characters, so it is
-# emitted between literal quotes. Roundtrip is idempotent (fixed key order).
+# `name` is written as an escaped JSON string (RFC 8259, section 7): quotes,
+# backslashes and control bytes are escaped, and every other byte goes out as it is.
+# A name that is not UTF-8 therefore makes a document that is not JSON (section 8.1),
+# and preset_from_json_str refuses it. Through 2.3.3 on cyrius 6.7.18 it read back.
+# Roundtrip is idempotent (fixed key order).
 fn preset_to_json(self, sb) {
     if (self <= 0) { return prani_handle_code(self, PRANI_ERR_INVALID_SPECIES); }   # ADR-0008
     if (sb <= 0) { return prani_handle_code(sb, PRANI_ERR_INVALID_SPECIES); }   # ADR-0008
@@ -188,7 +148,7 @@ fn preset_to_json(self, sb) {
     # preset_from_json_str decodes happily, re-encoded into a document prani's own
     # decoder refused, and a crafted one could add keys.
     str_builder_add_cstr(sb, "{\"name\":");
-    preset_json_add_cstr(sb, VoicePreset_name(self));
+    str_builder_add_json_cstr(sb, VoicePreset_name(self));
     str_builder_add_cstr(sb, ",\"species\":");
     str_builder_add_int(sb, VoicePreset_species(self));
     str_builder_add_cstr(sb, ",\"size\":");
@@ -211,7 +171,9 @@ fn preset_to_json(self, sb) {
 # says the same thing -- "this is not a species/voice config prani can build".
 #
 # WHAT IS REJECTED (2.0.5 -- the field-level half ADR-0002 left open):
-#   json == 0, or the document does not parse                        (2.0.3)
+#   json == 0, or the document does not parse                        (2.0.3).
+#     Since 2.4.0 (the stdlib's bayan 1.11.2) that includes a raw control byte, or
+#     bytes that are not UTF-8, in any string or key, the name's among them.
 #   `name` missing or not a JSON string. This was a LIVE SIGSEGV, not a range
 #     question: bayan_json_v_obj_get_by_cstr returns 0 for a missing key and
 #     bayan_json_v_str returns 0 for a non-string node, and str_data(0) then
@@ -235,9 +197,9 @@ fn preset_to_json(self, sb) {
 # PRESERVES, so an accepted document reaches the voice unchanged. Outside it,
 # preset_build would silently substitute the clamp bound (ADR-0001: never
 # fabricate a plausible answer) -- and a NaN would pass the clamp untouched
-# (audit F11) into svara. The 11 built-in presets all sit inside these ranges,
-# so prani's own preset_to_json output always roundtrips (asserted per-preset in
-# tests/preset.tcyr); only documents prani did not write can be rejected.
+# (audit F11) into svara. preset_make stores nothing outside these ranges, so a preset
+# it made, the 11 built-in ones among them, roundtrips when its name is UTF-8 (asserted
+# in tests/preset.tcyr and tests/hardening.tcyr). A field set raw may not.
 fn preset_from_json_str(json) {
     if (json == 0) { return PRANI_ERR_INVALID_SPECIES; }
     var root = bayan_json_v_parse_buf(json, strlen(json));
@@ -393,6 +355,3 @@ fn preset_all() {
     if (preset_all_push(v, preset_alligator()) < 0) { return PRANI_ERR_ALLOC; }
     return v;
 }
-
-# prani:real-source-end
-#endif

@@ -11,29 +11,18 @@ include "lib/naad.cyr"
 include "lib/svara.cyr"
 include "src/real.cyr"
 include "src/error.cyr"
-include "src/f64/error.cyr"
 include "src/logging.cyr"
 include "src/rng.cyr"
-include "src/f64/rng.cyr"
 include "src/dsp.cyr"
-include "src/f64/dsp.cyr"
 include "src/spatial.cyr"
-include "src/f64/spatial.cyr"
 include "src/vocalization.cyr"
 include "src/fatigue.cyr"
-include "src/f64/fatigue.cyr"
 include "src/emotion.cyr"
-include "src/f64/emotion.cyr"
 include "src/sequence.cyr"
-include "src/f64/sequence.cyr"
 include "src/species.cyr"
-include "src/f64/species.cyr"
 include "src/bridge.cyr"
-include "src/f64/bridge.cyr"
 include "src/tract.cyr"
-include "src/f64/tract.cyr"
 include "src/voice.cyr"
-include "src/f64/voice.cyr"
 include "tests/realt.cyr"
 
 alloc_init();
@@ -82,6 +71,49 @@ assert_eq(pr_clamp(pr_from(5), 0, PR_ONE), PR_ONE, "pr_clamp bounds above");
 assert_eq(pr_clamp(pr_neg(PR_ONE), 0, PR_ONE), 0, "and below");
 assert_eq(pr_min(rt_nan, PR_ONE), PR_ONE, "pr_min(NaN, b) is b, as f64_min");
 assert_eq(pr_max(rt_nan, PR_ONE), PR_ONE, "pr_max(NaN, b) is b, as f64_max");
+# 2.4.0: a NaN is ignored on either side, the stdlib's rule since cyrius 6.7.21.
+assert_eq(pr_min(PR_ONE, rt_nan), PR_ONE, "pr_min(a, NaN) is a (NaN through 2.3.3)");
+assert_eq(pr_max(PR_ONE, rt_nan), PR_ONE, "pr_max(a, NaN) is a (NaN through 2.3.3)");
+assert_eq(prani_is_nan(pr_min(rt_nan, rt_nan)), 1, "two NaNs have no smaller one");
+assert_eq(prani_is_nan(pr_max(rt_nan, rt_nan)), 1, "nor a larger");
+# Every pair of nine values, against the stdlib's own builtins in f64: the three
+# primitives with branches of their own answer what f64_min, f64_max and f64_clamp do.
+fn rt_val(i) {
+    if (i == 0) { return pr_neg(PRANI_POS_INF); }
+    if (i == 1) { return pr_neg(PR_TWO); }
+    if (i == 2) { return pr_neg(PR_ONE); }
+    if (i == 3) { return pr_neg(0); }
+    if (i == 4) { return 0; }
+    if (i == 5) { return PR_ONE; }
+    if (i == 6) { return PR_TWO; }
+    if (i == 7) { return PRANI_POS_INF; }
+    return pr_of64(RT_NAN64);
+}
+# rt_agrees(r, w64) -- 1 iff the real r is the f64 w64 in the format, a NaN being any NaN.
+fn rt_agrees(r, w64) {
+    if (f64_eq(w64, w64) == 0) { return prani_is_nan(r); }
+    if (r == pr_of64(w64)) { return 1; }
+    return 0;
+}
+var rt_mm = 0;
+var rt_i = 0;
+while (rt_i < 9) {
+    var rt_j = 0;
+    while (rt_j < 9) {
+        var rt_a = rt_val(rt_i);
+        var rt_b = rt_val(rt_j);
+        var rt_a64 = pr_to64(rt_a);
+        var rt_b64 = pr_to64(rt_b);
+        rt_mm = rt_mm + rt_agrees(pr_min(rt_a, rt_b), f64_min(rt_a64, rt_b64));
+        rt_mm = rt_mm + rt_agrees(pr_max(rt_a, rt_b), f64_max(rt_a64, rt_b64));
+        rt_mm = rt_mm + rt_agrees(pr_clamp(rt_a, rt_b, PRANI_POS_INF), f64_clamp(rt_a64, rt_b64, F64_INFINITY));
+        rt_mm = rt_mm + rt_agrees(pr_clamp(rt_a, pr_neg(PRANI_POS_INF), rt_b),
+          f64_clamp(rt_a64, f64_neg(F64_INFINITY), rt_b64));
+        rt_j = rt_j + 1;
+    }
+    rt_i = rt_i + 1;
+}
+assert_eq(rt_mm, 324, "min, max and both ends of clamp agree with the f64 builtins on 81 pairs each");
 assert_eq(pr_lt(rt_nan, PR_ONE) + pr_le(rt_nan, PR_ONE) + pr_gt(rt_nan, PR_ONE) + pr_ge(rt_nan, PR_ONE), 0,
   "every compare against a NaN is false");
 assert_eq(pr_eq(rt_nan, rt_nan), 0, "a NaN equals nothing, itself included");
@@ -165,4 +197,4 @@ assert_eq(t_ulps(c5_one, t_next_up(c5_one)), 1, "control: the next real up is 1 
 assert_eq(t_ulps(pr_neg(0), 0), 0, "control: -0 and +0 share a key");
 
 var rc = assert_summary();
-syscall(60, rc);
+syscall(SYS_EXIT, rc);

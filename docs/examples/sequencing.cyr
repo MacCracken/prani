@@ -429,9 +429,8 @@ fn main() {
     println(" samples, rather than erroring");
 
     # 2.0.5 bounds timing_spread. A spread of 1e6 s at 44100 Hz asks for 4.41e10
-    # offset samples -- 705 GB for the mix alone -- and a failed allocation in
-    # the vec layer aborts the process, which a library cannot report. So the
-    # demand is checked BEFORE anything is allocated and comes back as a code.
+    # offset samples -- 705 GB for the mix alone, far past what one vec holds. So
+    # the demand is checked BEFORE anything is rendered and comes back as a code.
     var absurd = sequence_synthesize_chorus(voices, PRANI_VOC_HOWL, PRANI_INTENT_SOCIAL,
       SR, pr_from(1), pr_from(1000000));
     if (prani_is_err(absurd) == 1) {
@@ -449,4 +448,4 @@ fn main() {
 }
 
 var r = main();
-syscall(60, r);
+syscall(SYS_EXIT, r);

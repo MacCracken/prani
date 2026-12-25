@@ -27,13 +27,16 @@ jobs:
         # (matches patra / sigil). The installer itself is fetched at the SAME tag
         # (2.3.1, audit 2026-11-17 D): from `main` it was whatever cyrius's default
         # branch held that day, so a change there could break or alter a build of
-        # an unchanged prani commit. A tag's copy is immutable.
+        # an unchanged prani commit. A tag's copy is immutable. It is downloaded to a
+        # file and then run (2.4.0): piped into sh, a failed download left sh an empty
+        # script to succeed at, and the step passed with no toolchain installed.
         run: |
           set -e
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf "https://raw.githubusercontent.com/MacCracken/cyrius/$CYRIUS_VERSION/scripts/install.sh" | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/MacCracken/cyrius/$CYRIUS_VERSION/scripts/install.sh"
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Resolve dependencies
@@ -63,13 +66,12 @@ jobs:
         # a measured accuracy (tests/realt.cyr's assert_real).
         run: cyrius test -D PRANI_F32
 
-      - name: Generated f64 build — src/f64/ matches its sources
-        # The f64 build compiles src/f64/<module>.cyr, which scripts/gen-f64.sh
-        # writes from src/<module>.cyr (ADR-0010: cycc's #inline copies its
-        # arguments, so the f64 build is spelled in the builtins directly). Like
-        # dist/, it is tracked, and an edit to src/ without re-running the script
-        # leaves the f64 build compiling the old code. Fail on that first.
-        run: sh scripts/gen-f64.sh --check
+      - name: Float format — arithmetic goes through src/real.cyr
+        # ADR-0010. A `f64_*` call on a real compiles in the f32 build and computes
+        # on the wrong bits, so src/ writes its arithmetic over the pr_* primitives.
+        # Through 2.3.3 the generator of the f64 build's copy refused a source that
+        # did not; that copy is gone since 2.4.0, and this is the check that stayed.
+        run: sh scripts/check-format.sh
 
       # ORDER MATTERS: this runs BEFORE the audit, not after. tests/prani.bcyr
       # benchmarks `dist/prani.cyr` — the generated bundle, deliberately, since
@@ -95,7 +97,8 @@ jobs:
       - name: Allocation funnel — every prani allocation is checked
         # 2.2.0, ADR-0008. prani reports a refused allocation as PRANI_ERR_ALLOC,
         # and tests/allocrefused.tcyr proves it for every allocation made through
-        # src/error.cyr's prani_alloc / prani_vec_new / prani_vec_push. That proof
+        # src/error.cyr's five helpers (prani_alloc, prani_vec_new,
+        # prani_vec_with_capacity, prani_vec_push, prani_vec_reserve). That proof
         # covers only what passes through them, so this fails on any raw `alloc`,
         # `vec_new` or `vec_push` elsewhere in src/: a raw one stores through a
         # refusal or exits the process, and the suite would never see it.

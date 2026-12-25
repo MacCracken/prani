@@ -11,10 +11,8 @@
 
 include "src/real.cyr"
 include "src/error.cyr"
-include "src/f64/error.cyr"
 include "src/logging.cyr"
 include "src/fatigue.cyr"
-include "src/f64/fatigue.cyr"
 include "tests/realt.cyr"
 
 alloc_init();
@@ -318,7 +316,7 @@ assert_eq(pr_clamp(G_NAN, 0, PR_ONE), G_NAN, "f64_clamp passes NaN straight thro
 assert_eq(pr_clamp(PRANI_POS_INF, 0, PR_ONE), PR_ONE, "f64_clamp DOES bound +inf to hi");
 assert_eq(pr_clamp(PRANI_NEG_INF, 0, PR_ONE), 0, "f64_clamp DOES bound -inf to lo");
 assert_eq(pr_max(G_NAN, 0), 0, "pr_max(NaN, 0) == 0 -- NaN is dropped, not propagated");
-assert_eq(pr_max(0, G_NAN), G_NAN, "pr_max(0, NaN) == NaN -- f64_max is ASYMMETRIC");
+assert_eq(pr_max(0, G_NAN), 0, "pr_max(0, NaN) == 0 -- on either side (2.4.0, was NaN)");
 assert_eq(pr_gt(G_NAN, PR_FAT_BOUT_RESET_SECS), 0, "pr_gt(NaN, 5.0) == 0 -- a NaN rest never resets the bout");
 assert_eq(prani_in_range(G_NAN, 0, PR_FAT_MAX_DURATION_S), 0, "duration guard rejects NaN");
 assert_eq(prani_in_range(PRANI_POS_INF, 0, PR_FAT_MAX_DURATION_S), 0, "duration guard rejects +inf");
@@ -485,4 +483,4 @@ fatigue_rest(kr, KD_1E9);
 assert_eq(FatigueState_bout_calling_time(kr), 0, "and accepts 1e9 s, which ends the bout");
 
 var rc = assert_summary();
-syscall(60, rc);
+syscall(SYS_EXIT, rc);

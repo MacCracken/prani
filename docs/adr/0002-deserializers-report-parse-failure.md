@@ -57,6 +57,10 @@ its own serialized output, and it is roadmap 2.0.5 rather than smuggled in here.
 - **Negative** — callers must now check `prani_is_err` on a deserializer's
   return. Any consumer that fed these untrusted input was previously getting
   silent garbage, so there is no correct existing behaviour to break.
+- **Neutral** — what fails to parse is the stdlib's to say, and it has grown: a repeated
+  key or a leading zero since 2.1.1, and since 2.4.0 a raw control byte or bytes that are
+  not UTF-8 in any string. The rows are in
+  [input-ranges.md](../architecture/input-ranges.md#a-json-document-240).
 - **Neutral** — the guard is at the parse boundary only, so a well-formed
   document with out-of-range values is still accepted. That gap is now written
   down instead of being an accident.

@@ -1,0 +1,97 @@
+# lib/cpuid.cyr — which x86 instructions this process may run: CPUID, XCR0 and FMA3
+# Usage: include "lib/cpuid.cyr" (lib/simd.cyr and lib/math.cyr include it; no public fn of its own:
+#        a program asks simd_has_avx2() / simd_has_fma(), lib/simd.cyr)
+# Includes nothing.
+#
+# WHY ITS OWN MODULE. lib/simd.cyr's ymm wrappers and lib/math.cyr's f64_fma ask the same question,
+# and neither includes the other. One definition, two includers; the fns keep the `_simd_` names
+# they had in lib/simd.cyr until 6.7.23. CHANGELOG [6.7.23]
+#
+# A CPU feature bit is not enough (Intel SDM vol. 1 §14.3, §14.5.3): unless the OS saves the ymm state,
+# every VEX instruction (AVX, AVX2, FMA3, the scalar forms too) #UDs. `_simd_os_ymm()` is that check;
+# lib/simd.cyr's *AVX2 runtime capability gate* has the rule's history. CHANGELOG [6.7.19]
+#
+# 2 = uncached, 0 = no, 1 = yes. CPUID and XCR0 are fixed for the life of the process and each
+# probe writes the caller's stack buffer, so — unlike sha_ni / aes_ni — no CAS latch is needed: a
+# race runs CPUID twice and stores the same answer.
+var _simd_ymm_cache = 2;
+var _fma_cache = 2;
+
+# CPUID leaf `leaf`, sub-leaf 0, into out[0] = EAX, out[1] = EBX, out[2] = ECX (x86 only; a no-op
+# elsewhere, so the caller's zeroed buffer reads 0 for every bit and every leaf).
+fn _simd_cpuid_probe(out, leaf): i64 {
+    #ifdef CYRIUS_ARCH_X86
+    asm {
+        param_load(rdi, 0);            # out
+        param_load(rax, 1);            # eax = leaf
+        0x53;                          # push rbx (callee-saved; CPUID clobbers it)
+        0x31; 0xC9;                    # xor ecx, ecx (sub-leaf 0)
+        0x0F; 0xA2;                    # cpuid (zero-extends eax / ebx / ecx / edx)
+        0x48; 0x89; 0x07;              # mov [rdi], rax
+        0x48; 0x89; 0x5F; 0x08;        # mov [rdi+8], rbx
+        0x48; 0x89; 0x4F; 0x10;        # mov [rdi+16], rcx
+        0x5B;                          # pop rbx
+    }
+    #endif
+    return 0;
+}
+
+# XCR0 bits 31:0 (eax of xgetbv with ecx = 0, zero-extended) into *out (x86 only). xgetbv #UDs
+# unless CR4.OSXSAVE is set: call it only once CPUID.1:ECX.OSXSAVE reads 1.
+fn _simd_xcr0_probe(out): i64 {
+    #ifdef CYRIUS_ARCH_X86
+    asm {
+        param_load(rdi, 0);            # out
+        0x31; 0xC9;                    # xor ecx, ecx (XCR0)
+        0x0F; 0x01; 0xD0;              # xgetbv       (edx:eax = XCR0)
+        0x48; 0x89; 0x07;              # mov [rdi], rax
+    }
+    #endif
+    return 0;
+}
+
+# Register `reg` (0 = EAX, 1 = EBX, 2 = ECX) of CPUID leaf `leaf`, sub-leaf 0; 0 off x86.
+fn _simd_cpuid(leaf, reg): i64 {
+    var out[24];
+    store64(&out, 0);
+    store64(&out + 8, 0);
+    store64(&out + 16, 0);
+    _simd_cpuid_probe(&out, leaf);
+    return load64(&out + reg * 8) & 0xFFFFFFFF;
+}
+
+# The OS-state rule over the raw values — CPUID.0:EAX, CPUID.1:ECX, XCR0 — 1 if the OS saves the
+# ymm state: leaf 1 exists, OSXSAVE (bit 27), AVX (bit 28), XCR0 bits 2:1 = 11b. Pure, so a test
+# can drive every bit (tests/tcyr/crossos/simd_has_avx2_consistent.tcyr).
+fn _simd_ymm_rule(max_leaf, ecx1, xcr0): i64 {
+    if (max_leaf < 1) { return 0; }
+    if (((ecx1 >> 27) & 1) == 0) { return 0; }   # OSXSAVE
+    if (((ecx1 >> 28) & 1) == 0) { return 0; }   # AVX
+    if ((xcr0 & 6) != 6) { return 0; }           # XCR0: the SSE and AVX state enabled
+    return 1;
+}
+
+# 1 if the OS saves the ymm state, so VEX code (AVX, AVX2, FMA3) can run, else 0 (always 0 off
+# x86). Cached after the first probe.
+fn _simd_os_ymm(): i64 {
+    if (_simd_ymm_cache != 2) { return _simd_ymm_cache; }
+    var max_leaf = _simd_cpuid(0, 0);
+    var ecx = 0;
+    if (max_leaf >= 1) { ecx = _simd_cpuid(1, 2); }
+    var xcr0[8];
+    store64(&xcr0, 0);
+    if (((ecx >> 27) & 1) == 1) { _simd_xcr0_probe(&xcr0); }   # OSXSAVE: xgetbv is legal
+    var yes = _simd_ymm_rule(max_leaf, ecx, load64(&xcr0) & 0xFFFFFFFF);
+    _simd_ymm_cache = yes;
+    return yes;
+}
+
+# 1 if FMA3 code can run here — the OS saves the ymm state and CPUID.1:ECX bit 12 is set — else 0
+# (always 0 off x86). Cached after the first probe. lib/simd.cyr's simd_has_fma() is this.
+fn _simd_fma3(): i64 {
+    if (_fma_cache != 2) { return _fma_cache; }
+    var yes = 0;
+    if (_simd_os_ymm() == 1) { yes = (_simd_cpuid(1, 2) >> 12) & 1; }
+    _fma_cache = yes;
+    return yes;
+}

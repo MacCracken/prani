@@ -26,8 +26,6 @@
 # declaration order (0-based), matching Rust's default enum layout.
 # ================================================================
 
-# prani:real-source
-#ifdef PRANI_F32
 var PRANI_SP_WOLF        = 0;    # long howls, barks, growls, whines. f0 150-1200
 var PRANI_SP_DOG         = 1;    # barks, whines, growls, yelps. f0 100-2000
 var PRANI_SP_CAT         = 2;    # meow, purr, hiss, yowl. f0 200-1000
@@ -781,6 +779,3 @@ fn species_params_from_node(node) {
     if (species_params_in_range(p) == 0) { return PRANI_ERR_INVALID_SPECIES; }
     return p;
 }
-
-# prani:real-source-end
-#endif

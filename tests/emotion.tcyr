@@ -7,10 +7,8 @@
 
 include "src/real.cyr"
 include "src/error.cyr"
-include "src/f64/error.cyr"
 include "src/vocalization.cyr"
 include "src/emotion.cyr"
-include "src/f64/emotion.cyr"
 include "tests/realt.cyr"
 
 alloc_init();
@@ -522,6 +520,22 @@ assert_eq(emotion_select_intent(ga), PRANI_ERR_INVALID_VOCALIZATION, "select_int
 assert_eq(emotion_evaluate(ga), PRANI_ERR_INVALID_VOCALIZATION, "evaluate rejects");
 
 # ================================================================
+# A NaN target through update(), which has no error channel: the state turns NaN and
+# the readers refuse it, as through 2.3.3. The blend's hold must not hide it. Since
+# 2.4.0 pr_min and pr_max ignore a NaN on either side, so a hold that computed its
+# answer with them would give the old value back as the new one.
+test_group("input-range guards -- a NaN target via update()");
+var gu = emotion_with_values(T_0_5, T_0_5);
+emotion_update(gu, pr_div(0, 0), T_0_5);
+assert_eq(prani_is_nan(emotion_valence(gu)), 1, "a NaN valence target is stored");
+assert_eq(emotion_arousal(gu), T_0_5, "arousal still blends");
+assert_eq(emotion_valence_zone(gu), PRANI_ERR_INVALID_VOCALIZATION, "valence_zone rejects it");
+emotion_update(gu, T_0_5, pr_div(0, 0));
+assert_eq(prani_is_nan(emotion_valence(gu)), 1, "a NaN state stays one under a good target");
+assert_eq(prani_is_nan(emotion_arousal(gu)), 1, "a NaN arousal target is stored");
+assert_eq(emotion_arousal_zone(gu), PRANI_ERR_INVALID_VOCALIZATION, "arousal_zone rejects it");
+
+# ================================================================
 # smoothing is the field evaluate() does not read but does check: it cannot
 # reach an out-of-contract value through with_smoothing (which clamps), and it
 # corrupts valence/arousal on the very next tick.
@@ -688,4 +702,4 @@ emotion_set(zb, pr_neg(t_next_up(ZB_0_2)), T_0_5);
 assert_eq(emotion_valence_zone(zb), PRE_VZ_NEGATIVE, "and the real below it Negative");
 
 var rc = assert_summary();
-syscall(60, rc);
+syscall(SYS_EXIT, rc);

@@ -101,10 +101,7 @@
 # ================================================================
 # Non-integer literal constants (IEEE-754 hex; decimals in comments).
 # ================================================================
-# prani:real-source
 #ifdef PRANI_F32
-#ifdef PRANI_F32
-
 var PR_ST_0_3   = 0x3E99999A;           # 0.3   effort_amp base; effort breathiness delta scale
 var PR_ST_0_02  = 0x3CA3D70A;           # 0.02  the internal render block, 20 ms (vocalize's)
 var PR_ST_1_2   = 0x3F99999A;           # 1.2   effort_amp multiplier
@@ -283,8 +280,6 @@ fn stream_new(voice, voc, intent, sample_rate, duration) {
     if (prani_is_err(options) == 1) { return options; }
     var contour_pts = prani_vec_new();
     if (contour_pts < 0) { return contour_pts; }
-    var block = prani_vec_new();
-    if (block < 0) { return block; }
     var tilt_cell = prani_alloc(8);
     if (tilt_cell < 0) { return tilt_cell; }
     store64(tilt_cell, 0);
@@ -308,10 +303,10 @@ fn stream_new(voice, voc, intent, sample_rate, duration) {
     if (block_size < 1) { block_size = 1; }
     # 2.2.1: the reused block is sized for a whole block here, once. Each render
     # truncates it and pushes into capacity it already has, so the FIRST fill
-    # allocates no more than every later one does. Through 2.2.0 the first fill
-    # grew it from empty inside the callback (about 16 KB at 44.1 kHz).
-    var pre_rc = prani_vec_push_zeros(block, block_size);
-    if (pre_rc < 0) { return pre_rc; }   # PRANI_ERR_ALLOC (ADR-0008)
+    # allocates no more than every later one does: nothing, since 2.4.0. Through 2.2.0
+    # it grew the block from empty inside the callback (about 16 KB at 44.1 kHz).
+    var block = prani_vec_with_capacity(block_size);
+    if (block < 0) { return block; }   # PRANI_ERR_ALLOC (ADR-0008)
     SynthStream_set_voice(self, voice);
     SynthStream_set_vocalization(self, voc);
     SynthStream_set_intent(self, intent);
@@ -410,10 +405,10 @@ fn stream_samples_rendered(self) {
 # The 200 B this module owned are 0 since 2.0.9: `options` and `contour_pts` are
 # hoisted into SynthStream and reused, and the contour writes through
 # stream_pitch_contour_at_into. The block vec followed in 2.0.10, through
-# crtract_synthesize_into. What a fill keeps today is svara's: one
-# svara_glottal_new per 20 ms internal block (560 B since svara 3.13.0), which
-# only caching the source could remove, and that would change the audio.
-# tests/allocbudget.tcyr holds prani's own share at 0 B.
+# crtract_synthesize_into, and the glottal source in 2.4.0: the tract is built with
+# one and every block restarts it (crtract_glottal_start), with the same samples. So
+# a fill allocates nothing, the first one included; tests/allocbudget.tcyr holds it at
+# 0 B.
 #
 # INTERNAL BLOCKS (2.2.1, ADR-0009, audit B3). The host's buffer is served from
 # fixed 20 ms blocks rendered on the stream's own timeline (stream_render_block),
@@ -541,7 +536,7 @@ fn stream_next_block(self, block_size) {
     # zero samples, and hand fill_buffer an empty vec -- so it returned an EMPTY
     # VEC, indistinguishable from a finished stream. That silent-empty result is
     # exactly what 2.0.5 exists to replace. The upper bound is one vec's, enforced
-    # by prani_vec_push_zeros below: `remaining` can be 2^53, far more than a block
+    # by prani_vec_with_capacity below: `remaining` can be 2^53, far more than a block
     # can hold. A refused block renders nothing, so a smaller one still drains it.
     if (block_size < 0) { return PRANI_ERR_INVALID_VOCALIZATION; }
     var total = SynthStream_total_samples(self);
@@ -552,8 +547,8 @@ fn stream_next_block(self, block_size) {
     var actual = block_size;
     if (remaining < actual) { actual = remaining; }
     if (actual == 0) { return prani_vec_new(); }   # or PRANI_ERR_ALLOC (2.2.0)
-    var buf = prani_vec_new();
-    if (buf < 0) { return buf; }   # PRANI_ERR_ALLOC (2.2.0)
+    var buf = prani_vec_with_capacity(actual);
+    if (buf < 0) { return buf; }   # or PRANI_ERR_ALLOC (2.2.0)
     var rc = prani_vec_push_zeros(buf, actual);
     if (prani_is_err(rc) == 1) { return rc; }
     # 2.2.0: a fill that writes nothing here, where `actual` samples remain, is a
@@ -694,6 +689,3 @@ fn stream_contour_roar(points) {
     if (stream_contour_push(points, PR_ONE, PR_ST_0_7) < 0) { return PRANI_ERR_ALLOC; }
     return PRANI_ERR_NONE;
 }
-
-# prani:real-source-end
-#endif

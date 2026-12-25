@@ -15,7 +15,8 @@ Only the current release is supported. Fixes land forward; nothing is backported
 
 | Version | Supported | |
 |---------|-----------|---|
-| 2.1.1 | Yes | current release; needs cyrius 6.7.2 or later |
+| 2.4.0 | Yes | current release; needs cyrius 6.7.23 or later |
+| 2.1.1 – 2.3.3 | No | superseded; they need cyrius 6.7.2 or later, and 2.3.3 is the last release that builds below cyrius 6.7.23. Built on cyrius 6.7.18 or older, their derived JSON decoders (`SpeciesParams_from_json_str`, for one) read past the end of a document cut inside a key, and of some whole ones where a key holds an escaped quote |
 | 2.1.0 | No | superseded; `crtract_set_formant_blend` accepts an infinite target bandwidth and then renders NaN, through svara 3.6.0 |
 | 2.0.14 | No | superseded; the same bandwidth defect, through svara 3.5.6. It is the last release that builds below cyrius 6.7.2 |
 | 2.0.6 – 2.0.13 | No | superseded; `crvoice_vocalize` aborts the process past 2^28 samples on any toolchain, and on an overflowing sample count when built with cyrius 6.6.8 or later, or for aarch64 |

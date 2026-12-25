@@ -40,9 +40,11 @@
 #
 # MEASURED, 2026-08-31 (these are what the guards rest on -- not conjecture):
 #   f64_max(NaN, b) -> b   and   f64_max(a, NaN) -> NaN
-#     (f64_max is `if (f64_gt(a,b)) a else b`, and every NaN compare is false)
+#     (f64_max was `if (f64_gt(a,b)) a else b`, and every NaN compare is false.
+#     Since cyrius 6.7.21 it ignores a NaN on either side, so the second is a; no
+#     outcome below changes)
 #   NaN distance           -> dist = reference -> output == the gain-1.0 result
-#   NaN reference_distance -> dist = NaN -> an all-NaN buffer
+#   NaN reference_distance -> gain = NaN / dist = NaN -> an all-NaN buffer
 #   negative distance      -> clamped up to reference -> full-volume audio
 #   +inf distance          -> gain 0 -> a digitally silent buffer
 #   reference_distance 0   -> gain 0 -> silence;  with distance 0 too: 0/0 = NaN
@@ -82,10 +84,7 @@
 # ================================================================
 # Float constants (IEEE-754 hex bit patterns; decimal in comment).
 # ================================================================
-# prani:real-source
 #ifdef PRANI_F32
-#ifdef PRANI_F32
-
 var PR_SP_0_02  = 0x3CA3D70A;           # 0.02   air-absorption distance coeff
 var PR_SP_0_9   = 0x3F666666;           # 0.9    Doppler velocity clamp fraction
 #else
@@ -141,10 +140,10 @@ fn spatial_apply_distance_attenuation(samples, distance, reference_distance, sam
     if (prani_is_finite(dt) == 0) { return PRANI_ERR_INVALID_TRACT; }
     var alpha = pr_div(dt, pr_add(rc, dt));
 
-    var output = prani_vec_new();
+    var n = vec_len(samples);
+    var output = prani_vec_with_capacity(n);
     if (output < 0) { return output; }   # PRANI_ERR_ALLOC (2.2.0)
     var prev = 0;
-    var n = vec_len(samples);
     var i = 0;
     while (i < n) {
         var s = vec_get(samples, i);
@@ -230,10 +229,10 @@ fn spatial_apply_doppler_shift(samples, velocity, _sample_rate) {
     var out_len = pr_to(pr_div(pr_from(len), ratio));
     #endif
     # Moving away stretches a buffer up to 1.9x, so one past ~1.41e8 samples can
-    # outgrow a vec. Refused before the first push, which would be a process exit.
+    # outgrow a vec. Refused here, as the bad argument it is.
     if (prani_buffer_len_ok(out_len) == 0) { return PRANI_ERR_INVALID_VOCALIZATION; }
 
-    var output = prani_vec_new();
+    var output = prani_vec_with_capacity(out_len);
     if (output < 0) { return output; }   # PRANI_ERR_ALLOC (2.2.0)
     var i = 0;
     while (i < out_len) {
@@ -259,6 +258,3 @@ fn spatial_apply_doppler_shift(samples, velocity, _sample_rate) {
     }
     return output;
 }
-
-# prani:real-source-end
-#endif

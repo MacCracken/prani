@@ -12,17 +12,12 @@
 
 include "src/real.cyr"
 include "src/error.cyr"
-include "src/f64/error.cyr"
 include "src/logging.cyr"
 include "src/rng.cyr"
-include "src/f64/rng.cyr"
 include "src/dsp.cyr"
-include "src/f64/dsp.cyr"
 include "src/vocalization.cyr"
 include "src/sequence.cyr"
-include "src/f64/sequence.cyr"
 include "src/species.cyr"
-include "src/f64/species.cyr"
 include "tests/realt.cyr"
 
 # ---- test constants (IEEE-754 hex) -----------------------------------------
@@ -588,4 +583,4 @@ SpeciesParams_set_shimmer(ks, t_next_up(pr_of64(0x3fb999999999999a)));
 assert_eq(species_params_validate(ks), PRANI_ERR_INVALID_SPECIES, "the real above it is not");
 
 var rc = assert_summary();
-syscall(60, rc);
+syscall(SYS_EXIT, rc);

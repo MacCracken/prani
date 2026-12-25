@@ -6,9 +6,10 @@
 # `alloc` returned 0 and prani stored through it (a fault at the null page); a
 # refused `vec_new` returned 0 and prani used it as a vec; a refused `vec_push` grow
 # exited the process ("vec: alloc failed"). Since 2.2.0 every allocation goes
-# through src/error.cyr's funnel (prani_alloc / prani_vec_new / prani_vec_push),
-# whose memory comes from prani_alloc_raw, and scripts/check-alloc.sh fails the
-# build if src/ allocates any other way.
+# through src/error.cyr's funnel (prani_alloc / prani_vec_new / prani_vec_push, and
+# since 2.4.0 prani_vec_with_capacity / prani_vec_reserve), whose memory comes from
+# prani_alloc_raw, and scripts/check-alloc.sh fails the build if src/ allocates any
+# other way.
 #
 # THE MECHANISM. cycc keeps the last definition of a function, so this suite
 # redefines two:
@@ -39,33 +40,20 @@ include "lib/naad.cyr"
 include "lib/svara.cyr"
 include "src/real.cyr"
 include "src/error.cyr"
-include "src/f64/error.cyr"
 include "src/logging.cyr"
 include "src/rng.cyr"
-include "src/f64/rng.cyr"
 include "src/dsp.cyr"
-include "src/f64/dsp.cyr"
 include "src/spatial.cyr"
-include "src/f64/spatial.cyr"
 include "src/vocalization.cyr"
 include "src/fatigue.cyr"
-include "src/f64/fatigue.cyr"
 include "src/emotion.cyr"
-include "src/f64/emotion.cyr"
 include "src/sequence.cyr"
-include "src/f64/sequence.cyr"
 include "src/species.cyr"
-include "src/f64/species.cyr"
 include "src/bridge.cyr"
-include "src/f64/bridge.cyr"
 include "src/tract.cyr"
-include "src/f64/tract.cyr"
 include "src/voice.cyr"
-include "src/f64/voice.cyr"
 include "src/preset.cyr"
-include "src/f64/preset.cyr"
 include "src/stream.cyr"
-include "src/f64/stream.cyr"
 include "src/ffi.cyr"
 include "tests/realt.cyr"
 
@@ -77,6 +65,7 @@ var FI_FROM = 2;
 var FI_MODE = 0;
 var FI_COUNT = 0;
 var FI_N = 0;
+var FI_SIZE = 0;   # the last size asked for while armed
 # the stdlib's, every request in the unit
 var GA_MODE = 0;
 var GA_COUNT = 0;
@@ -91,6 +80,7 @@ var GA_ARENA = 0x40000000;   # 1 GiB, reserved lazily (NORESERVE)
 fn prani_alloc_raw(state, size) {
     if (FI_MODE != FI_OFF) {
         FI_COUNT = FI_COUNT + 1;
+        FI_SIZE = size;
         if (FI_MODE == FI_ONE) {
             if (FI_COUNT == FI_N) { return 0; }
         }
@@ -117,7 +107,7 @@ fn alloc(size): i64 {
     }
     if (GA_BASE == 0) {
         # PROT_READ|WRITE, MAP_PRIVATE|ANONYMOUS|NORESERVE
-        GA_BASE = syscall(9, 0, GA_ARENA, 3, 0x4022, 0 - 1, 0);
+        GA_BASE = syscall(SYS_MMAP, 0, GA_ARENA, 3, 0x4022, 0 - 1, 0);
         if (GA_BASE < 0) { GA_BASE = 0; return 0; }
         GA_PTR = GA_BASE;
         GA_END = GA_BASE + GA_ARENA;
@@ -435,7 +425,7 @@ J_PHRASE = str_data(str_builder_build(jsb));
 # ================================================================
 # The funnel itself.
 # ================================================================
-test_group("the funnel: prani_alloc / prani_vec_new / prani_vec_push");
+test_group("the funnel: prani_alloc and the four vec helpers");
 fi_arm(FI_ONE, 1);
 assert_eq(prani_alloc(64), PRANI_ERR_ALLOC, "prani_alloc reports a refusal");
 fi_arm(FI_ONE, 1);
@@ -452,6 +442,42 @@ fi_disarm();
 assert_eq(vec_len(fz_v), 16, "and leaves the vec as it was");
 assert_eq(vec_get(fz_v, 15), 15, "control: with its contents intact");
 assert_eq(prani_vec_push(fz_v, 99), PRANI_ERR_NONE, "control: the next push, unrefused, grows it");
+fi_arm(FI_ONE, 1);
+assert_eq(prani_vec_with_capacity(5), PRANI_ERR_ALLOC, "prani_vec_with_capacity reports a refused header");
+fi_arm(FI_ONE, 2);
+assert_eq(prani_vec_with_capacity(5), PRANI_ERR_ALLOC, "prani_vec_with_capacity reports refused data");
+assert_eq(fi_disarm(), 2, "control: those are its two requests");
+fi_arm(FI_ONE, 1);
+assert_eq(prani_vec_reserve(fz_v, 100), PRANI_ERR_ALLOC, "prani_vec_reserve reports a refused grow");
+assert_eq(fi_disarm(), 1, "control: that is its one request");
+assert_eq(vec_len(fz_v), 17, "and leaves the vec as it was");
+assert_eq(vec_cap(fz_v), 32, "with the capacity it had");
+fi_arm(FI_ONE, 1);
+assert_eq(prani_vec_push_zeros(fz_v, 100), PRANI_ERR_ALLOC, "prani_vec_push_zeros reports it");
+fi_arm(FI_ONE, 1);
+assert_eq(prani_vec_extend(fz_v, fz_v), PRANI_ERR_ALLOC, "and prani_vec_extend");
+fi_disarm();
+assert_eq(vec_len(fz_v), 17, "neither having appended anything (through 2.3.3 what fitted stayed)");
+# Past half of one vec's limit doubling would pass it, so the grow stops at the limit.
+# The request is refused, so the 2 GiB is only asked for.
+var fz_half = alloc(24);
+store64(fz_half + 8, 0);
+store64(fz_half + 16, VEC_CAP_MAX / 2 + 1);
+fi_arm(FI_ONE, 1);
+assert_eq(prani_vec_reserve(fz_half, VEC_CAP_MAX / 2 + 2), PRANI_ERR_ALLOC, "a grow past half the limit, refused");
+fi_disarm();
+assert_eq(FI_SIZE, VEC_CAP_MAX * 8, "and it had asked for exactly the limit");
+# A render makes its room before its first sample, so a refused one has not moved the
+# tract: through 2.3.3 the refusal came part way, with the generator already drawn from.
+var fz_tr = crtract_new(species_params(PRANI_SP_SNAKE), SR8);
+var fz_st = PrRng_state(CreatureTract_rng(fz_tr));
+var fz_out = prani_vec_with_capacity(0);
+fi_arm(FI_ONE, 1);
+assert_eq(crtract_synthesize_noise_into(fz_tr, 400, fz_out), PRANI_ERR_ALLOC, "a render refused its room");
+fi_disarm();
+assert_eq(PrRng_state(CreatureTract_rng(fz_tr)), fz_st, "drew nothing from the tract's generator");
+assert_eq(crtract_synthesize_noise_into(fz_tr, 400, fz_out), fz_out, "control: unrefused, it renders");
+assert_neq(PrRng_state(CreatureTract_rng(fz_tr)), fz_st, "control: and draws");
 ga_arm(FI_ONE, 0);
 var fz_raw = svara_glottal_new(pr_to64(F220), pr_to64(SR8));
 var fz_svara = ga_disarm();
@@ -462,7 +488,9 @@ assert_gt(fz_svara, 0, "control: while the stdlib's does see them");
 assert_eq(streq(prani_err_name(PRANI_ERR_ALLOC), "allocation refused"), 1, "the code has its name");
 
 # ================================================================
-# Every public constructor and entry point.
+# Every public constructor and entry point. A crtract_synthesize case asks for 7
+# allocations since 2.4.0 and the purr for 6, where they had asked for 12 and 11: the
+# buffer is allocated once, at its length, and no longer grown there from 16 slots.
 # ================================================================
 fi_case("refused: prani_rng_new", &case_rng, 1, PRANI_ERR_ALLOC);
 fi_case("refused: dcblocker_new", &case_dcblocker, 1, PRANI_ERR_ALLOC);
@@ -477,12 +505,12 @@ fi_case("refused: sequence elements and phrase", &case_phrase, 4, PRANI_ERR_ALLO
 fi_case("refused: crtract_options_new", &case_options, 1, PRANI_ERR_ALLOC);
 fi_case("refused: crtract_new (laryngeal)", &case_tract_wolf, 4, PRANI_ERR_ALLOC);
 fi_case("refused: crtract_new (noise-only)", &case_tract_snake, 4, PRANI_ERR_ALLOC);
-fi_case("refused: crtract_synthesize, laryngeal", &case_synth_wolf, 8, PRANI_ERR_ALLOC);
-fi_case("refused: crtract_synthesize, syringeal", &case_synth_crow, 8, PRANI_ERR_ALLOC);
-fi_case("refused: crtract_synthesize, noise-only", &case_synth_snake, 8, PRANI_ERR_ALLOC);
-fi_case("refused: crtract_synthesize, stridulatory", &case_synth_cricket, 8, PRANI_ERR_ALLOC);
-fi_case("refused: crtract_synthesize, vibratile", &case_synth_bee, 8, PRANI_ERR_ALLOC);
-fi_case("refused: crtract_synthesize_purr", &case_purr, 8, PRANI_ERR_ALLOC);
+fi_case("refused: crtract_synthesize, laryngeal", &case_synth_wolf, 7, PRANI_ERR_ALLOC);
+fi_case("refused: crtract_synthesize, syringeal", &case_synth_crow, 7, PRANI_ERR_ALLOC);
+fi_case("refused: crtract_synthesize, noise-only", &case_synth_snake, 7, PRANI_ERR_ALLOC);
+fi_case("refused: crtract_synthesize, stridulatory", &case_synth_cricket, 7, PRANI_ERR_ALLOC);
+fi_case("refused: crtract_synthesize, vibratile", &case_synth_bee, 7, PRANI_ERR_ALLOC);
+fi_case("refused: crtract_synthesize_purr", &case_purr, 6, PRANI_ERR_ALLOC);
 
 # crvoice_vocalize for every species, through each vocalization it supports that
 # takes a distinct path: formant transitions, syringeal coupling, subharmonics,
@@ -534,8 +562,9 @@ fi_case("refused: crtract_from_json_str", &case_tract_json, 3, PRANI_ERR_ALLOC);
 fi_case("refused: preset_from_json_str", &case_preset_json, 1, PRANI_ERR_ALLOC);
 fi_case("refused: sequence_call_phrase_from_json_str", &case_phrase_json, 2, PRANI_ERR_ALLOC);
 
-# The stream: a refusal in stream_new is its return; one in a fill retires the
-# stream (ADR-0003) and stream_last_error names it.
+# The stream: a refusal in stream_new is its return. One in a fill would retire the
+# stream (ADR-0003) with its code in stream_last_error, which these cases read, but
+# since 2.4.0 a fill allocates nothing (tests/allocbudget.tcyr).
 VOC_SP = PRANI_SP_WOLF;
 VOC_V = PRANI_VOC_HOWL;
 fi_case("refused: stream_new + stream_fill_buffer (laryngeal)", &case_stream, 6, PRANI_ERR_ALLOC);
@@ -620,7 +649,26 @@ var ng_lfo = ga_disarm();
 var ng_own = ng_all - ng_noise - ng_lfo;
 assert_gt(ng_noise + ng_lfo, 0, "control: naad's two constructors allocate");
 assert_gte(ng_own, 1, "control: svara's own requests come first");
-var ng_tract = crtract_new(species_params(PRANI_SP_WOLF), SR8);
+# crtract_new builds a voiced tract's source last (2.4.0), so the source's requests are
+# the last ones a wolf's makes.
+var ng_wolf = species_params(PRANI_SP_WOLF);
+ga_arm(FI_ONE, 0);
+var ng_ref = crtract_new(ng_wolf, SR8);
+var ng_total = ga_disarm();
+assert_eq(prani_is_err(ng_ref), 0, "control: unrefused, crtract_new builds");
+assert_gt(ng_total, ng_all, "control: and makes more requests than the source's");
+var ng_j = ng_own + 1;
+var ng_new = 0;
+while (ng_j <= ng_all) {
+    ga_arm(FI_ONE, ng_total - ng_all + ng_j);
+    var ng_c = crtract_new(ng_wolf, SR8);
+    ga_disarm();
+    if (ng_c == PRANI_ERR_SVARA) { ng_new = ng_new + 1; }
+    ng_j = ng_j + 1;
+}
+assert_eq(ng_new, ng_noise + ng_lfo, "each naad refusal in the source is crtract_new's PRANI_ERR_SVARA");
+# A bee's tract has no source, so a laryngeal render asked of it makes one per call.
+var ng_tract = crtract_new(species_params(PRANI_SP_BEE), SR8);
 var ng_opts = crtract_options_new(0, HALF);
 var ng_out = prani_vec_new();
 prani_vec_push_zeros(ng_out, 400);
@@ -642,4 +690,4 @@ assert_eq(prani_is_err(ng_good), 0, "control: unrefused, the same call renders")
 assert_eq(vec_len(ng_out), 400, "control: all 400 samples");
 
 var rc = assert_summary();
-syscall(60, rc);
+syscall(SYS_EXIT, rc);

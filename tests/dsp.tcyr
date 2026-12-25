@@ -5,10 +5,8 @@
 
 include "src/real.cyr"
 include "src/error.cyr"
-include "src/f64/error.cyr"
 include "src/logging.cyr"
 include "src/dsp.cyr"
-include "src/f64/dsp.cyr"
 include "tests/realt.cyr"
 
 alloc_init();
@@ -181,10 +179,11 @@ assert_eq(prani_vec_push_zeros(pz, VEC_CAP_MAX + 1), PRANI_ERR_INVALID_VOCALIZAT
 assert_eq(prani_vec_push_zeros(pz, 9223372036854775807), PRANI_ERR_INVALID_VOCALIZATION,
   "i64::MAX, where f64_to lands on an overflow");
 assert_eq(vec_len(pz), 3, "and the buffer is untouched");
-# A header claiming to be full. Only its length is read before the refusal, so
-# this costs no memory; a real one would be 2 GiB of zeros.
+# A header claiming to be full. Only its length and capacity are read before the
+# refusal, so this costs no memory; a real one would be 2 GiB of zeros.
 var pz_full = alloc(24);
 store64(pz_full + 8, VEC_CAP_MAX);
+store64(pz_full + 16, VEC_CAP_MAX);
 assert_eq(prani_vec_push_zeros(pz_full, 1), PRANI_ERR_INVALID_VOCALIZATION, "a full vec takes no more");
 assert_eq(prani_vec_push_zeros(pz_full, 0), 0, "control: appending nothing is still valid");
 
@@ -200,7 +199,8 @@ assert_eq(prani_vec_extend(ex_dst, ex_src), PRANI_ERR_NONE, "extend returns ERR_
 assert_eq(vec_len(ex_dst), 2, "every element appended");
 assert_eq(vec_get(ex_dst, 1), NAN_BITS, "a NaN element is copied VERBATIM, not rejected");
 assert_eq(prani_vec_extend(ex_dst, vec_new()), PRANI_ERR_NONE, "an empty src is not an error");
+assert_eq(prani_vec_extend(pz_full, ex_src), PRANI_ERR_INVALID_VOCALIZATION, "a full dst takes no more");
 assert_eq(vec_len(ex_dst), 2, "and appends nothing");
 
 var rc = assert_summary();
-syscall(60, rc);
+syscall(SYS_EXIT, rc);

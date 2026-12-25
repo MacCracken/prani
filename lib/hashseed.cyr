@@ -114,3 +114,17 @@ fn _hm_seed_get(): i64 {
     if (atomic_cas(&_hm_seed, 0, v) == 1) { return v; }
     return _hm_seed;   # lost the race — adopt the winner so every thread agrees
 }
+
+# FNV-1a hash of a null-terminated string, a cstr key's in both maps: seeded basis and finalizer (above). 6.7.24: one
+# copy; lib/hashmap.cyr and lib/hashmap_fast.cyr each had it. CHANGELOG [6.7.24]
+fn hash_str(s): i64 {
+    if (s == 0) { return 0; }
+    var h = 0xCBF29CE484222325 ^ _hm_seed_get();
+    var hi = 0;
+    while (load8(s + hi) != 0) {
+        h = h ^ load8(s + hi);
+        h = h * 0x100000001B3;
+        hi = hi + 1;
+    }
+    return _hm_mix(h);
+}

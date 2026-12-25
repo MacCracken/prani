@@ -190,9 +190,10 @@ var CLOCK_MONOTONIC_RAW = 4;
 # production code leaves it 0. CHANGELOG [6.6.5].
 var _bench_clock_fp = 0;
 
-# Windows monotonic nanoseconds from QueryPerformanceCounter, spelled RAW for the same
-# reason lib/chrono.cyr's `_chrono_qpc_ns` is: calling lib/syscalls_windows.cyr's
-# `sys_qpc_ns()` here made a PE build of a bench-only consumer fail with
+# Windows monotonic nanoseconds from QueryPerformanceCounter, spelled RAW (lib/chrono.cyr had
+# the same copy until 6.7.22, when its clock became lib/syscalls.cyr's
+# sys_clock_monotonic_ns): calling lib/syscalls_windows.cyr's `sys_qpc_ns()` here made a PE
+# build of a bench-only consumer fail with
 # `undefined function 'sys_qpc_ns'`, where 6.6.4's `syscall(228)` had built — at 6.6.5
 # this file included nothing, so it carried no edge the vendoring closure could follow.
 # Since 6.6.9 it includes its own definers (syscalls, alloc, string, fmt, vec, fnptr —

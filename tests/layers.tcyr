@@ -31,33 +31,20 @@ include "lib/naad.cyr"
 include "lib/svara.cyr"
 include "src/real.cyr"
 include "src/error.cyr"
-include "src/f64/error.cyr"
 include "src/logging.cyr"
 include "src/rng.cyr"
-include "src/f64/rng.cyr"
 include "src/dsp.cyr"
-include "src/f64/dsp.cyr"
 include "src/spatial.cyr"
-include "src/f64/spatial.cyr"
 include "src/vocalization.cyr"
 include "src/fatigue.cyr"
-include "src/f64/fatigue.cyr"
 include "src/emotion.cyr"
-include "src/f64/emotion.cyr"
 include "src/sequence.cyr"
-include "src/f64/sequence.cyr"
 include "src/species.cyr"
-include "src/f64/species.cyr"
 include "src/bridge.cyr"
-include "src/f64/bridge.cyr"
 include "src/tract.cyr"
-include "src/f64/tract.cyr"
 include "src/voice.cyr"
-include "src/f64/voice.cyr"
 include "src/preset.cyr"
-include "src/f64/preset.cyr"
 include "src/stream.cyr"
-include "src/f64/stream.cyr"
 include "tests/realt.cyr"
 
 alloc_init();
@@ -185,4 +172,4 @@ var lv_15 = lv_drain(stream_new(crvoice_new(PRANI_SP_LION), PRANI_VOC_ROAR, PRAN
 lv_pin("stream_lion_roar", lv_15, 4410, 0x3f50dd710e399473);
 
 var rc = assert_summary();
-syscall(60, rc);
+syscall(SYS_EXIT, rc);

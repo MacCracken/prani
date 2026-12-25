@@ -7,9 +7,7 @@
 
 include "src/real.cyr"
 include "src/error.cyr"
-include "src/f64/error.cyr"
 include "src/rng.cyr"
-include "src/f64/rng.cyr"
 include "tests/realt.cyr"
 
 alloc_init();
@@ -109,4 +107,4 @@ while (cr_i < 100000) {
 assert_eq(cr_bad, 0, "100000 draws, each the rounded f64 draw (2.3.1's f32 build: 25% more than an ulp off)");
 
 var rc = assert_summary();
-syscall(60, rc);
+syscall(SYS_EXIT, rc);

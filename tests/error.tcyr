@@ -7,7 +7,6 @@
 
 include "src/real.cyr"
 include "src/error.cyr"
-include "src/f64/error.cyr"
 include "tests/realt.cyr"
 
 alloc_init();
@@ -126,5 +125,56 @@ assert_eq(prani_is_non_negative(0), 1, "is_non_negative accepts 0 (a zero durati
 assert_eq(prani_is_non_negative(pr_neg(PR_ONE)), 0, "is_non_negative rejects negative");
 assert_eq(prani_is_non_negative(e_nan), 0, "is_non_negative rejects NaN");
 
+# ================================================================
+test_group("prani_vec_with_capacity -- room for a known length, once (2.4.0)");
+var wc = prani_vec_with_capacity(100);
+assert_eq(vec_len(wc), 0, "it is empty");
+assert_eq(vec_cap(wc), 100, "and holds exactly what was asked for");
+var wc_m0 = alloc_used();
+var wc_i = 0;
+while (wc_i < 100) { if (prani_vec_push(wc, wc_i) < 0) { wc_i = 1000; } wc_i = wc_i + 1; }
+assert_eq(alloc_used() - wc_m0, 0, "100 pushes into it allocate nothing");
+assert_eq(vec_len(wc), 100, "control: they are all there");
+assert_eq(prani_vec_push(wc, 100), PRANI_ERR_NONE, "one more is not an error");
+assert_gt(alloc_used() - wc_m0, 0, "control: and that one does allocate");
+assert_eq(vec_get(wc, 0) + vec_get(wc, 99) + vec_get(wc, 100), 199, "control: with the contents kept");
+var wc0 = prani_vec_with_capacity(0);
+assert_eq(wc0 > 0, 1, "0 is a valid length: an empty vec");
+assert_eq(vec_cap(wc0), 0, "with no buffer yet");
+assert_eq(prani_vec_push(wc0, 7), PRANI_ERR_NONE, "which a push makes");
+assert_eq(vec_get(wc0, 0), 7, "control: the element is there");
+assert_eq(prani_vec_with_capacity(0 - 1), PRANI_ERR_INVALID_VOCALIZATION, "a negative length is refused");
+assert_eq(prani_vec_with_capacity(VEC_CAP_MAX + 1), PRANI_ERR_INVALID_VOCALIZATION, "so is one past a vec's limit");
+
+# ================================================================
+test_group("prani_vec_reserve -- at most one grow, before the pushes (2.4.0)");
+var rs = prani_vec_with_capacity(0);
+assert_eq(prani_vec_reserve(rs, 100), PRANI_ERR_NONE, "room in an empty vec");
+assert_eq(vec_cap(rs), 100, "is exactly the room asked for");
+assert_eq(prani_vec_push(rs, 11), 0, "control: a push");
+var rs_m0 = alloc_used();
+assert_eq(prani_vec_reserve(rs, 99), PRANI_ERR_NONE, "1 + 99 fits");
+assert_eq(prani_vec_reserve(rs, 0), PRANI_ERR_NONE, "0 more always does");
+assert_eq(alloc_used() - rs_m0, 0, "and room that is there allocates nothing");
+assert_eq(prani_vec_reserve(rs, 100), PRANI_ERR_NONE, "1 + 100 does not");
+assert_eq(vec_cap(rs), 200, "a small overrun doubles, so growth stays amortised");
+assert_eq(prani_vec_reserve(rs, 500), PRANI_ERR_NONE, "1 + 500 is past the double");
+assert_eq(vec_cap(rs), 501, "and is given exactly");
+assert_eq(vec_len(rs), 1, "control: the length never moves");
+assert_eq(vec_get(rs, 0), 11, "control: nor the contents");
+assert_eq(prani_vec_reserve(rs, 0 - 1), PRANI_ERR_INVALID_VOCALIZATION, "a negative count is refused");
+assert_eq(prani_vec_reserve(rs, VEC_CAP_MAX), PRANI_ERR_INVALID_VOCALIZATION, "so is a length past one vec's limit");
+assert_eq(prani_vec_reserve(rs, 9223372036854775807), PRANI_ERR_INVALID_VOCALIZATION, "and one that would wrap");
+assert_eq(vec_cap(rs), 501, "control: a refused request leaves the vec alone");
+assert_eq(prani_vec_reserve(0, 1), PRANI_ERR_INVALID_VOCALIZATION, "a null vec is reported");
+assert_eq(prani_vec_reserve(PRANI_ERR_ALLOC, 1), PRANI_ERR_ALLOC, "an error handle passes through");
+# A header claiming to be one short of the limit: refused before anything is grown, so
+# only the header is read.
+var rs_big = alloc(24);
+store64(rs_big, 0);
+store64(rs_big + 8, VEC_CAP_MAX - 1);
+store64(rs_big + 16, VEC_CAP_MAX - 1);
+assert_eq(prani_vec_reserve(rs_big, 2), PRANI_ERR_INVALID_VOCALIZATION, "one slot left, two asked for");
+
 var rc = assert_summary();
-syscall(60, rc);
+syscall(SYS_EXIT, rc);

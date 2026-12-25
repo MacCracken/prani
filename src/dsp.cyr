@@ -30,10 +30,7 @@
 
 # 0.995 pole radius: R in H(z) = (1 - z^-1) / (1 - R z^-1). Standard DC-block
 # corner (~35 Hz @ 44.1 kHz). Non-integer literal -> module-top hex constant.
-# prani:real-source
 #ifdef PRANI_F32
-#ifdef PRANI_F32
-
 var PRANI_DCBLOCK_R = 0x3F7EB852;           # 0.995
 #else
 var PRANI_DCBLOCK_R = 0x3fefd70a3d70a3d7;   # 0.995
@@ -213,6 +210,8 @@ fn prani_vec_extend(dst, src) {
     if (dst <= 0) { return prani_handle_code(dst, PRANI_ERR_INVALID_VOCALIZATION); }   # ADR-0008
     if (src <= 0) { return prani_handle_code(src, PRANI_ERR_INVALID_VOCALIZATION); }   # ADR-0008
     var n = vec_len(src);
+    var rc = prani_vec_reserve(dst, n);   # 2.4.0: at most one grow, before the first copy
+    if (rc < 0) { return rc; }
     var i = 0;
     while (i < n) {
         if (prani_vec_push(dst, vec_get(src, i)) < 0) { return PRANI_ERR_ALLOC; }
@@ -257,20 +256,21 @@ fn prani_vec_scale(v, k) {
 #           and f64_to saturates anything below -2^63 to i64::MIN. Appending
 #           nothing in that case is F11's exact complaint -- "a silent empty
 #           result where an error would be better."
-#   n past one vec's limit is REPORTED too, because the push it would reach is a
-#   process exit: "vec: capacity overflow", and no return value to check.
-#   Not catchable here, because the count no longer carries it: f64_to(NaN) is 0
-#   and an overflow is i64::MAX. Call sites range the f64 BEFORE the cast
-#   (prani_sample_count_ok, prani_seq_samples_ok).
+#   n past one vec's limit is REPORTED too: no vec can hold it, and until cyrius
+#   6.7.21 the push it would reach was a process exit. A NaN count cannot be caught
+#   here, because the count no longer carries it: f64_to(NaN) is 0 and an overflow
+#   is i64::MAX. Call sites range the f64 BEFORE the cast (prani_sample_count_ok,
+#   prani_seq_samples_ok).
 #
-# The buffer is untouched either way, so no valid input changes behaviour and no
+# The buffer is untouched on every error, a refused allocation's too (since 2.4.0:
+# before, the zeros pushed so far stayed). So no valid input changes behaviour and no
 # caller's output changes for ANY input: only the returned code moves, from 0 to
 # a negative, on counts that were already broken. Every call site checks it.
 fn prani_vec_push_zeros(v, n) {
-    if (v <= 0) { return prani_handle_code(v, PRANI_ERR_INVALID_VOCALIZATION); }   # ADR-0008
-    if (prani_buffer_len_ok(n) == 0) { return PRANI_ERR_INVALID_VOCALIZATION; }
-    # Both terms are within VEC_CAP_MAX here, so this sum cannot wrap.
-    if (prani_buffer_len_ok(vec_len(v) + n) == 0) { return PRANI_ERR_INVALID_VOCALIZATION; }
+    # 2.4.0: prani_vec_reserve makes the three checks (the handle, n, len + n) and at
+    # most one grow, before the first push.
+    var rc = prani_vec_reserve(v, n);
+    if (rc < 0) { return rc; }
     var i = 0;
     while (i < n) {
         if (prani_vec_push(v, 0) < 0) { return PRANI_ERR_ALLOC; }
@@ -288,6 +288,3 @@ fn prani_map_naad_error(naad_code) {
     prani_log_error("prani: naad backend synthesis init failed");
     return PRANI_ERR_SYNTHESIS_FAILED;
 }
-
-# prani:real-source-end
-#endif

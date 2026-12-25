@@ -66,6 +66,7 @@ enum SysNr {
     SYS_FCNTL = 72;
     SYS_GETCWD = 79;
     SYS_CHDIR = 80;
+    SYS_FCHDIR = 81;        # → Darwin fchdir 13 (EMACHO_SYSXLAT; 6.7.20)
     SYS_MKDIR = 83;
     SYS_RMDIR = 84;
     SYS_UNLINK = 87;
@@ -118,6 +119,7 @@ enum SysNr {
     SYS_CLONE = 56;
     SYS_MUNMAP = 11;
     SYS_FUTEX = 202;
+    SYS_CLOCK_GETTIME = 228;      # rerouted at parse time to EMACHO_CLOCK_X86; returns ns (6.7.22)
     SYS_GETTID = 186;
     SYS_SET_TID_ADDRESS = 218;    # NO route: Darwin has no set_tid_address (see the header)
     SYS_EXIT_GROUP = 231;
@@ -125,6 +127,13 @@ enum SysNr {
     SYS_SECCOMP = 317;
     SYS_GETRANDOM = 318;
     SYS_EXECVEAT = 322;
+    # 6.7.20 — the fd-based mount API: Linux numbers, declared so portable source compiles;
+    # Darwin has none of it, so the wrappers decline with -78 and never emit 428-432.
+    SYS_OPEN_TREE = 428;
+    SYS_MOVE_MOUNT = 429;
+    SYS_FSOPEN = 430;
+    SYS_FSCONFIG = 431;
+    SYS_FSMOUNT = 432;
     SYS_PIDFD_OPEN = 434;         # Linux number stubbed; macOS has no pidfd (async subprocess is Linux-only)
     SYS_LANDLOCK_CREATE_RULESET = 444;
     SYS_LANDLOCK_ADD_RULE = 445;
@@ -218,8 +227,11 @@ enum SysNr {
     SYS_UNLINKAT = 263;
     SYS_RENAMEAT = 264;
     SYS_LINKAT = 265;
+    SYS_SYMLINKAT = 266;    # → Darwin symlinkat 474 (EMACHO_SYSXLAT; 6.7.22)
+    SYS_READLINKAT = 267;   # → Darwin readlinkat 473 (EMACHO_SYSXLAT; 6.7.22)
     SYS_FCHMODAT = 268;
     SYS_UTIMENSAT = 280;
+    SYS_FCHMODAT2 = 452;    # NO route: Darwin has no fchmodat2, the wrapper declines -78 (6.7.22)
     # v6.5.16: sysctl + gettimeofday, backing lib/sys.cyr's macOS sys_uname /
     # sys_sysinfo (Darwin has neither uname(2) nor sysinfo(2)). These are the ONLY
     # two entries in this enum that are NOT Linux numbers: this peer's convention

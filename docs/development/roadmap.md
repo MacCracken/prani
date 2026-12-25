@@ -36,28 +36,26 @@
       an example is not a host. **Blocked on kiran and joshua porting up the stack.**
 - [ ] ⛔ **svara's own allocations stop at the null page.** prani reports every
       refusal of its own allocations (ADR-0008), and what svara reports it passes on.
-      Refusals of svara's own fixed-size allocations end the process inside svara, and
-      `svara_tract_new` uses a `vec_push` that exits. That is svara's ADR-0009.
-      **Blocked on svara reporting more.** When it does, pass the codes on, and add the
-      windows to `tests/allocrefused.tcyr`'s naad section.
-- [ ] ⛔ **A vec cannot be created at its final size.** A render whose length is known
-      up front (`crvoice_vocalize_with_intent`'s output, the purr path) still grows
-      by doubling, because the stdlib has no `vec_with_capacity` and svara declined
-      to hand-build vec headers rather than depend on the layout. Found as audit A7.
-      **Blocked on a stdlib `vec_with_capacity`.** When it lands, pre-size through
-      `prani_vec_new`'s funnel, so the refusal is still reported (ADR-0008).
-- [ ] ⛔ **The derive-generated decoders take the last of two equal keys and accept
-      `05`.** `#derive(Serialize)` is the compiler's, so `PrRng`, `DcBlocker`, the
-      fatigue and emotion types, `IntentModifiers`, `SpeciesParams`, `CallElement` and
-      `CallBout` answer a duplicate key differently from prani's four hand-written
-      decoders, which bayan 1.11.1 made strict. Found at 2.1.1. **Blocked on cyrius's
-      derive.** When it changes, add the case to `tests/hardening.tcyr`'s duplicate-key
-      group.
+      A refusal of one of svara's own fixed-size allocations ends the process inside
+      svara, by its ADR-0009. Since 2.4.0 only construction is exposed: `crtract_new`
+      makes a wolf's 29 allocations, and refusing each in turn on svara 3.15.0 comes
+      back as an error 11 times and ends the process 18 times. A block of a render, and
+      a stream fill, allocate nothing of svara's. **Blocked on svara reporting more.**
+      When it does, pass the codes on, and add the windows to
+      `tests/allocrefused.tcyr`'s naad section.
+- [ ] ⛔ **The derive-generated decoders accept `05`.** `#derive(Serialize)` is the
+      compiler's, so `PrRng`, `DcBlocker`, the fatigue and emotion types,
+      `IntentModifiers`, `SpeciesParams`, `CallElement` and `CallBout` read a number
+      with a leading zero, which JSON does not allow and prani's four hand-written
+      decoders refuse. Found at 2.1.1, together with the last of two equal keys
+      winning, which cyrius 6.7.21 repaired (`tests/hardening.tcyr`'s duplicate-key
+      group covers it since 2.4.0). **Blocked on cyrius's derive.** When it changes,
+      add the case there.
 - ⛔ **Codegen.** The gap to the Rust is cycc against LLVM plus svara 3.x's extra work,
   and it belongs to cyrius. 2.3.0 measured it f32 against f32: 10.2× for prani's f32
   build and 9.3× for its f64 build (`docs/benchmarks.md`), so float width does not
-  explain it. Part of the f32 build's own cost is cycc's `#inline` copying its
-  arguments (ADR-0010).
+  explain it. The f32 build's own share is nearly gone: cyrius 6.7.23 stopped copying
+  an `#inline` body's arguments, and it now runs 1.014× the f64 build's instructions.
 
 ---
 
@@ -71,8 +69,9 @@ Each is deliberately left alone, with the condition that would change that.
   third instance. **Extract on the third, not before.**
 - **ADR-0003's retirement rule.** A failed fill retires the stream; 2.2.0 kept that
   for a refused allocation, because the bump arena frees nothing, so a refusal is not
-  one a later fill could wait out. **Revisit if prani ever allocates from something
-  that can free**, an arena a host can reset for instance.
+  one a later fill could wait out. A host can now route prani's allocations to an arena
+  of its own (`alloc_push`, cyrius 6.7.19), but since 2.4.0 a fill allocates nothing, so
+  none is left to refuse. **Revisit if a fill ever allocates again.**
 - **svara's sample-rate floor is a measurement.** It moved once, from >1000 Hz to
   >1200 Hz at svara 3.5.4. `tests/hardening.tcyr`'s F12 group pins 1200/1201 and
   7500/7501 with controls. **If those controls fail, re-measure; do not hardcode the
@@ -87,8 +86,3 @@ Each is deliberately left alone, with the condition that would change that.
   has no `Cargo.lock`. 2.3.0 built it offline from the local cargo cache, which
   resolved svara 1.0.0, naad 1.2.5 and hisab 1.4.0, and recorded the f32-vs-f32
   comparison in `docs/benchmarks.md`. **Revisit only for a fresh comparison.**
-- **The f64 build compiles generated twins because `#inline` copies its arguments**
-  (ADR-0010). Through the primitives, the f64 build measured 1.09× 2.2.1. **If cycc's
-  `#inline` stops copying its arguments, or cyrius gains a type alias,** measure
-  again, and retire `src/f64/` and `scripts/gen-f64.sh` if the primitives cost
-  nothing.

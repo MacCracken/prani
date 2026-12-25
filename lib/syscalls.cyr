@@ -58,7 +58,7 @@ include "lib/syscalls_aarch64_linux.cyr"
 #   (b) ESYSXLAT's whitelist must grow to cover the syscalls the tools
 #       use (stat/lseek/fork/execve/dup2/pipe → BSD equivalents +
 #       reroutes for the non-trivial ones).
-# Tracked as the macОS tool-surface follow-up. `cycc` itself is
+# Tracked as the macOS tool-surface follow-up. `cycc` itself is
 # UNAFFECTED — it uses its own x86-numbered `enum Sys`
 # (src/main_aarch64_macho.cyr) and self-hosts byte-identical (v6.0.33).
 #ifdef CYRIUS_TARGET_MACOS
@@ -98,6 +98,99 @@ include "lib/syscalls_x86_64_agnos.cyr"
 #ifdef CYRIUS_TARGET_CX
 include "lib/syscalls_x86_64_linux.cyr"
 #endif
+
+# ── The monotonic clock (6.7.22) ──
+#ifdef CYRIUS_TARGET_AGNOS
+var _sys_agnos_ms40 = 0;   # 1 once #95 has answered < 0: the latch sys_clock_monotonic_ns describes
+#endif
+
+# Nanoseconds on a monotonic clock: CLOCK_MONOTONIC on Linux and cx, and each other target's
+# equivalent below. Not wall time, and the zero point differs per target (usually boot), so only a
+# DIFFERENCE of two reads means anything. It never goes backwards. This is the one clock read a
+# timeout needs, here so a program that includes only this leaf has it on every target; until 6.7.22
+# the only portable read was lib/chrono.cyr's clock_now_ns, which is this fn now.
+#
+# ⛔ v6.6.1 — AGNOS NOW READS #95 (uptime_us, rdtsc), NOT #40 (uptime_ms, timer_ticks).
+# A foreground `run` program on AGNOS executes with IF CLEARED — only /bin/agnsh gets IF=1 —
+# so the 100 Hz timer ISR never fires, `timer_ticks` never advances, and #40 is FROZEN for
+# that program's entire run. Anything timing itself with it measured exactly zero, forever,
+# with no error. #95 is read via rdtsc and needs no interrupts, so it is the only correct
+# monotonic source on that path.
+#
+# ⚠ The trap was already documented TWO FILES AWAY, above the wrapper this function did not
+# call (`lib/syscalls_x86_64_agnos.cyr`, sys_uptime_us): "*#95 is the only correct clock
+# there*". AGNOS's own ABI note records that it cost two iron burns on the 3D arc's rung-10
+# gate before it was understood. The general-purpose clock still walked into it for four
+# minors. Filed 2026-09-07 from sakshi's 2.5.0 P(-1) audit.
+#
+# v6.2.6 bound it to #40 and that was correct WHEN WRITTEN — #95 did not exist yet.
+# Resolution improves as a side effect: µs rather than the 10 ms tick.
+#
+# ⛔ #95 ANSWERS -1 WHEN TSC CALIBRATION WAS REFUSED, and that is PERMANENT for the boot (and
+# ALWAYS under mirshi, which does not emulate #95). Multiplying the sentinel gave -1000 ns and
+# clock_now_ms truncated it to exactly 0 — a clock that stood still, so every
+# `while (clock_now_ms() - t0 < N)` wait on such a boot spun forever. So: #95 first, and on
+# the first negative answer LATCH to #40 (since agnos 1.57.7 #40 rides the calibrated TSC and
+# on a refused boot it is ticks x10, degraded but advancing). The latch, not a per-call retry:
+# one ENOSYS line under mirshi instead of one per read, one syscall per read instead of two,
+# and it cannot jump BACKWARDS from ms-since-boot to µs-since-calibration on a TSC_SELFTEST
+# kernel where #95 can turn valid mid-run. An idempotent scalar every thread computes the
+# same way, like _sys_qpf_hz (lib/syscalls_windows.cyr). ⚠ On agnos <= 1.57.6 a foreground
+# program on a refused boot has NO working clock at all (#40 is frozen at IF=0).
+# CHANGELOG [6.6.7], [6.7.22]
+fn sys_clock_monotonic_ns(): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (_sys_agnos_ms40 == 0) {
+        var us = sys_uptime_us();
+        if (us >= 0) { return us * 1000; }
+        _sys_agnos_ms40 = 1;
+    }
+    return sys_uptime_ms() * 1000000;
+    #endif
+    #ifdef CYRIUS_TARGET_WIN
+    # v6.6.5: QueryPerformanceCounter, ~100 ns tick. v6.2.13 bound this to syscall(228) →
+    # kernel32!GetTickCount64, whose counter advances in **15 ms** steps — so every duration
+    # under 15 ms measured as 0 or as one whole tick, on every cyrius program on Windows. QPC is
+    # the monotonic source (since system start; never wraps in practice).
+    return sys_qpc_ns();
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_WIN
+    var ts[16];
+    #ifdef CYRIUS_TARGET_MACOS
+    # v6.2.13 (issue 2026-06-16): the **arm64** Mach-O backend routes syscall(228)
+    # to libSystem `_clock_gettime_nsec_np(clock_id)`, which RETURNS the ns count
+    # in the return register — it does NOT fill the `&ts` timespec. So take the
+    # return value (ns) with the Darwin id; `&ts` is just the 3rd-arg placeholder
+    # the route expects.
+    # x86-macOS takes this SAME arm and is not "dead": since v6.5.16 EMACHO_CLOCK_X86 issues
+    # BSD gettimeofday and returns ns in rax — the same return-value contract. For clock id 0
+    # it is the timeval composed to ns (wall time, µs resolution); for EVERY other id, since
+    # 6.6.12, it is the mach_absolute_time gettimeofday copies out through its third argument,
+    # which is ns at Intel's 1:1 timebase — so this id-4 read is monotonic there too (until
+    # 6.6.12 the id was ignored and it was the REALTIME clock). It ALSO writes a timeval into
+    # `&ts` for every id, which is why nothing may read the buffer. This line read "x86-macOS
+    # does not route 228 → clock stays dead there; HELD" until 6.6.8; lib/bench.cyr's twin was
+    # corrected at 6.6.5.
+    # ⚠ The raw-228 contract across the reroutes is "returns the value; the buffer is
+    # unspecified": ns in the return register on both Macs (ms on PE, GetTickCount64), with
+    # arm64-macOS and PE never touching the buffer and x86-macOS filling a timeval. Portable
+    # code calls this fn rather than spelling 228. CHANGELOG [6.6.8]
+    #
+    # ⚠ v6.6.5: id **4** (CLOCK_MONOTONIC_RAW → mach_continuous_time), not 6. Darwin's
+    # CLOCK_MONOTONIC (6) is `gettimeofday - boottime` in Apple's Libc
+    # (gen/clock_gettime.c) and its `clock_getres` is NSEC_PER_USEC — MICROSECOND
+    # resolution, which is the 1,000 ns tick measured on ecb and ach. lib/sakshi.cyr and
+    # src/backend/common/runtime.cyr `_prof_clock_ns` already passed 4. CHANGELOG [6.6.5].
+    return syscall(SYS_CLOCK_GETTIME, 4, &ts);
+    #endif
+    #ifndef CYRIUS_TARGET_MACOS
+    sys_clock_gettime(CLOCK_MONOTONIC, &ts);
+    return load64(&ts) * 1000000000 + load64(&ts + 8);
+    #endif
+    #endif
+    #endif
+}
 
 # ── signal_ignore (v6.4.51) ──
 # Set a signal's disposition to SIG_IGN (ignore). Primary use: SIGPIPE — so a
@@ -254,6 +347,114 @@ fn _fd_write_nosigpipe(fd, buf, n): i64 {
     }
     #endif
     return sys_write(fd, buf, n);
+}
+
+# ── The auxiliary vector (6.7.21) ──
+# The kernel hands every Linux process its auxv: (tag, value) u64 pairs ending in AT_NULL (0),
+# laid out on the initial stack right above envp's NULL — [sp0] = argc, argv[], NULL, envp[], NULL,
+# auxv. A Linux executable reads it there, through the `_args_sp0` anchor its landing stored
+# (lib/syscalls_linux_common.cyr), as args_init and getenv read argv and envp: no open, no fd, no
+# /proc. So a chroot without /proc, a process with no free descriptor and a non-dumpable process
+# (whose /proc/self/auxv is root-owned 0400: EACCES) read it too; it read only /proc/self/auxv
+# and answered "none" there. The bytes are the same: the kernel's /proc copy is the vector it put on
+# the stack. Where no landing ran (`_args_sp0` 0: a `shared;` / `object;` image loaded by a foreign
+# host, a `kernel;` image) it reads /proc/self/auxv as before, and so do macOS (no such file: -1)
+# and cx (cxvm's own). Windows has no auxv (-1; ⛔ CYRIUS-2026-0056: "/proc/self/auxv" is a
+# drive-relative path any local user may plant there), agnos no Linux ELF auxv (0 bytes).
+# CHANGELOG [6.7.21]
+
+#ifdef CYRIUS_TARGET_LINUX
+# The address of the initial stack's first auxv pair (past argc, argv and its NULL, envp and its
+# NULL), or 0 where no landing stored the anchor.
+fn _auxv_stack(): i64 {
+    var sp = _args_sp0;
+    if (sp == 0) { return 0; }
+    var p = sp + 8 + (load64(sp) + 1) * 8;
+    while (load64(p) != 0) { p = p + 8; }
+    return p + 8;
+}
+
+# The bytes of the auxv at `a`, its AT_NULL pair included (the kernel always ends it with one).
+fn _auxv_stack_bytes(a): i64 {
+    var n = 0;
+    while (load64(a + n) != 0) { n = n + 16; }
+    return n + 16;
+}
+#endif
+
+# Copy this process's auxv into `buf`: whole pairs, up to and including AT_NULL, at most
+# `maxbytes` rounded down to a multiple of 16. The bytes copied, or -1 when there is none to read
+# (no landing ran and /proc/self/auxv cannot be opened — no /proc, no free fd, a non-dumpable
+# process; always on Windows), -2 when the read fails, -3 for a null `buf` or `maxbytes` < 16; 0
+# on agnos. lib/dynlib.cyr's dynlib_read_auxv is this. CHANGELOG [6.7.21]
+fn _auxv_copy(buf, maxbytes): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return 0;
+    #endif
+    if (buf == 0) { return 0 - 3; }
+    if (maxbytes < 16) { return 0 - 3; }
+    var cap = maxbytes / 16 * 16;
+    #ifdef CYRIUS_TARGET_WIN
+    return 0 - 1;
+    #endif
+    #ifdef CYRIUS_TARGET_LINUX
+    var a = _auxv_stack();
+    if (a != 0) {
+        var len = _auxv_stack_bytes(a);
+        if (len > cap) { len = cap; }
+        var i = 0;
+        while (i < len) {
+            store64(buf + i, load64(a + i));
+            i = i + 8;
+        }
+        return len;
+    }
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_WIN
+    var fd = sys_open("/proc/self/auxv", 0, 0);
+    if (fd < 0) { return 0 - 1; }
+    var total = 0;
+    while (total < cap) {
+        var n = sys_read(fd, buf + total, cap - total);
+        if (n < 0) { sys_close(fd); return 0 - 2; }
+        if (n == 0) { break; }
+        total = total + n;
+    }
+    sys_close(fd);
+    return total;
+    #endif
+    #endif
+}
+
+# The value tagged `tag` in the `nbytes` of auxv pairs at `auxv`, or 0 when no pair before AT_NULL
+# carries it.
+fn _auxv_find(auxv, nbytes, tag): i64 {
+    if (auxv == 0) { return 0; }
+    if (nbytes < 16) { return 0; }
+    var p = auxv;
+    var end = auxv + nbytes;
+    while (p + 16 <= end) {
+        var t = load64(p);
+        if (t == 0) { return 0; }
+        if (t == tag) { return load64(p + 8); }
+        p = p + 16;
+    }
+    return 0;
+}
+
+# The value the kernel passed this process for auxv entry `tag` (AT_PAGESZ 6, AT_HWCAP 16,
+# AT_SECURE 23, AT_RANDOM 25, AT_HWCAP2 26, AT_SYSINFO_EHDR 33, ...), or 0 when the vector has no
+# such entry or none can be read. On Linux from the initial stack (no /proc, no fd), else
+# /proc/self/auxv; 0 on Windows and agnos, and for every tag on macOS. CHANGELOG [6.7.21]
+fn auxv_get(tag): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    var a = _auxv_stack();
+    if (a != 0) { return _auxv_find(a, _auxv_stack_bytes(a), tag); }
+    #endif
+    var ab[4096];
+    var n = _auxv_copy(&ab, 4096);
+    return _auxv_find(&ab, n, tag);
 }
 
 # ── alloc.cyr, LAST ──

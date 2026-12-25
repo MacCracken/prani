@@ -8,7 +8,6 @@
 
 include "src/real.cyr"
 include "src/error.cyr"
-include "src/f64/error.cyr"
 include "src/vocalization.cyr"
 include "tests/realt.cyr"
 
@@ -219,4 +218,4 @@ assert_eq(strlen(jstr_2), strlen(jstr), "json idempotent -- same length");
 assert_eq(memeq(jstr, jstr_2, strlen(jstr)), 1, "json idempotent");
 
 var rc = assert_summary();
-syscall(60, rc);
+syscall(SYS_EXIT, rc);

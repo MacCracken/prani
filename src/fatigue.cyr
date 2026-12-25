@@ -19,10 +19,7 @@
 # ================================================================
 # Rate + scale constants (IEEE-754 hex bit patterns; decimals in comments).
 # ================================================================
-# prani:real-source
 #ifdef PRANI_F32
-#ifdef PRANI_F32
-
 var PR_FAT_FATIGUE_RATE     = 0x3C75C28F;           # 0.015  per second of calling
 var PR_FAT_HAB_STEP         = 0x3DCCCCCD;           # 0.1    per unreinforced alarm
 var PR_FAT_RECOVERY_RATE    = 0x3D8F5C29;           # 0.07   fatigue recovery per second rest
@@ -63,11 +60,10 @@ var PR_FAT_JITTER_SPAN      = 0x3ff8000000000000;   # 1.5    fatigue jitter incr
 #   record_call(+inf, _) -> fatigue clamps to 1.0 (f64_clamp DOES bound the
 #                           infinities), but bout_calling_time = +inf.
 #   record_call(-1000)   -> fatigue floors at 0, bout_calling_time = -1000.0.
-#   rest(NaN)            -> f64_max(NaN, 0) is 0, NOT NaN (f64_max is
-#                           asymmetric -- f64_max(0, NaN) IS NaN), so fatigue
-#                           and alarm_habituation are silently ZEROED: a
-#                           creature mid-bout reported fully rested, exactly
-#                           the fabricated-plausible-answer ADR-0001 rejects.
+#   rest(NaN)            -> f64_max(NaN, 0) is 0, NOT NaN, so fatigue and
+#                           alarm_habituation are silently ZEROED: a creature
+#                           mid-bout reported fully rested, exactly the
+#                           fabricated-plausible-answer ADR-0001 rejects.
 #   rest(-inf)           -> fatigue = +inf, outside its documented [0,1].
 #   rest(-1000)          -> fatigue = 70.15, also outside [0,1]. rest() has a
 #                           f64_max(_, 0) floor and no ceiling, so a negative
@@ -447,6 +443,3 @@ fn fatigue_modifiers(self) {
     if (out < 0) { return out; }   # PRANI_ERR_ALLOC (2.2.0)
     return fatigue_modifiers_into(self, out);
 }
-
-# prani:real-source-end
-#endif

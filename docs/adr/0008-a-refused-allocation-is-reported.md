@@ -40,7 +40,9 @@ the roadmap's shapes are used, because they answer different questions:
 - **The mechanism is one funnel.** `prani_alloc`, `prani_vec_new` and
   `prani_vec_push` in `src/error.cyr` are the only ways prani allocates.
   `scripts/check-alloc.sh` fails CI on any raw `alloc`, `vec_new` or `vec_push`
-  elsewhere in `src/`. The helpers draw from prani's own Allocator vtable. It
+  elsewhere in `src/`. *Since 2.4.0* there are two more, `prani_vec_with_capacity` and
+  `prani_vec_reserve`, for a buffer whose length is known before it is filled. The
+  helpers draw from prani's own Allocator vtable. It
   serves the same global arena through `alloc`, so where memory comes from does
   not change. What changes is that there is a seam: `tests/allocrefused.tcyr`
   redefines `prani_alloc_raw` and refuses prani's requests and nobody else's.
@@ -90,11 +92,14 @@ allocations stop at the null page by svara's ADR-0009, and `svara_tract_new`'s
 (the JSON readers) allocate on their own terms. prani does not pre-check memory it
 cannot see. The 2.2.0 changes do shrink the exposure: no svara target is
 allocated per call now. One `svara_glottal_new` per synthesis block remains, and
-it is svara's to report.
+it is svara's to report. *Since 2.4.0* there is one per tract, made by `crtract_new`:
+each block restarts it with svara 3.15.0's `svara_glottal_restart`, so a stream fill
+allocates nothing and has nothing left to refuse.
 
-`VEC_CAP_MAX` is unchanged: a vec past 2^28 elements still ends the process
-inside the stdlib. 2.0.14 already ranges every count before the first push
-(`prani_buffer_count_ok`).
+`VEC_CAP_MAX` is unchanged by this decision. At 2.2.0 a vec past 2^28 elements still ended
+the process inside the stdlib, and 2.0.14 already ranged every count before the first push
+(`prani_buffer_count_ok`). *Since cyrius 6.7.21* a checked push past it is refused
+instead, and prani reports that as it reports any other refusal.
 
 ## Consequences
 
@@ -141,4 +146,6 @@ inside the stdlib. 2.0.14 already ranges every count before the first push
   words.
 - **Pre-sizing every buffer so pushes never grow.** Correct only while every count
   is right, and silent the day one is wrong. Checked pushes stay correct either
-  way.
+  way. *2.4.0 does both:* a buffer whose length is known takes its room first, which cyrius 6.7.21 made
+  possible without knowing the vec's layout, and the pushes that fill it are still
+  checked. A 1 s howl retains 363,144 B, from 1,095,760.

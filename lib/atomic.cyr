@@ -10,13 +10,21 @@
 #
 #   atomic_load(ptr)                → i64
 #   atomic_store(ptr, val)          → void
+#   atomic_load_acquire(ptr)        → i64 (acquire)
+#   atomic_store_release(ptr, val)  → void (release)
 #   atomic_cas(ptr, expected, new)  → 1 if swapped, 0 if not
 #   atomic_fetch_add(ptr, delta)    → old value (pre-add)
 #   atomic_fence()                  → full memory barrier
 #
 # Semantics: `atomic_load` / `atomic_store` are atomicity-only
 # (no ordering) — aligned 8-byte loads/stores are atomic on both
-# x86_64 (TSO) and aarch64 (naturally aligned). `atomic_cas` /
+# x86_64 (TSO) and aarch64 (naturally aligned). The flag-publish
+# pair is `atomic_store_release` (writer: data, then the flag) and
+# `atomic_load_acquire` (reader: the flag, then the data) — aarch64
+# `stlr` / `ldar`, plain accesses on x86_64 (TSO already orders them)
+# and cx; no full fence on either side (6.7.20). ⚠ Both need an
+# 8-aligned `ptr`: `ldar` / `stlr` fault on a misaligned address
+# where `ldr` / `str` do not. `atomic_cas` /
 # `atomic_fetch_add` carry ACQUIRE-RELEASE ordering (the aarch64 atomics-barrier bug, v6.1.38:
 # x86 lock-prefixed RMW is full/seq-cst; aarch64 uses ldaxr/stlxr =
 # acquire-release — sufficient for lock acquire/release and the
@@ -28,7 +36,8 @@
 # vtable publish do).
 #
 # x86_64:   `lock cmpxchg` / `lock xadd` / `mfence`
-# aarch64:  `ldaxr`/`stlxr` LL-SC loops (acquire/release exclusive) +
+# aarch64:  `ldaxr`/`stlxr` LL-SC loops (acquire/release exclusive),
+#           `ldar` / `stlr` for the acquire load / release store, and
 #           `dmb ish` for `atomic_fence`. Plain `cas` / `ldadd` are
 #           ARMv8.1-LSE and not available on Pi 4 A72 (ARMv8.0-A), so
 #           the LL-SC form is used.
@@ -71,9 +80,51 @@ fn atomic_store(ptr, val): i64 {
     return 0;
 }
 
+# Atomic 8-byte load-ACQUIRE: no later load or store of this thread is performed before it, so a
+# reader that sees a flag published by atomic_store_release also sees what was written before the
+# publish. aarch64 `ldar` (a plain `ldr` cannot order the loads after it; the alternative was a
+# full `dmb ish` after the load); x86_64 a plain load (TSO: every load is an acquire); cx a plain
+# load (cxvm is one guest thread). ⚠ `ptr` must be 8-aligned: `ldar` raises an alignment fault on
+# a misaligned address where `ldr` does not. CHANGELOG [6.7.20]
+fn atomic_load_acquire(ptr): i64 {
+    var ret = 0;
+    #ifdef CYRIUS_ARCH_AARCH64
+    asm {
+        # Frame: [x29-8]=ptr, [x29-16]=ret.
+        param_load(x0, 0);             # ptr
+        0x00; 0xFC; 0xDF; 0xC8;        # ldar x0, [x0]
+        0xA0; 0x03; 0x1F; 0xF8;        # stur x0, [x29, #-16]  ; ret
+    }
+    #endif
+    #ifndef CYRIUS_ARCH_AARCH64
+    ret = load64(ptr);
+    #endif
+    return ret;
+}
+
+# Atomic 8-byte store-RELEASE: every earlier load and store of this thread is performed before
+# it — the publish half of atomic_load_acquire. aarch64 `stlr`; x86_64 a plain store (TSO: every
+# store is a release); cx a plain store. ⚠ `ptr` must be 8-aligned (`stlr`, as `ldar`).
+# CHANGELOG [6.7.20]
+fn atomic_store_release(ptr, val): i64 {
+    #ifdef CYRIUS_ARCH_AARCH64
+    asm {
+        param_load(x0, 0);             # ptr
+        param_load(x1, 1);             # val
+        0x01; 0xFC; 0x9F; 0xC8;        # stlr x1, [x0]
+    }
+    #endif
+    #ifndef CYRIUS_ARCH_AARCH64
+    store64(ptr, val);
+    #endif
+    return 0;
+}
+
 # Compare-and-swap. If *ptr == expected, set *ptr = new and return
-# 1; otherwise leave *ptr unchanged and return 0. Full memory
-# barrier on both arches.
+# 1; otherwise leave *ptr unchanged and return 0. Ordering: a full
+# barrier on x86 (`lock cmpxchg`), ACQUIRE-RELEASE on aarch64
+# (`ldaxr` / `stlxr`) — not a full barrier there; bracket with
+# atomic_fence() for one (see the header). CHANGELOG [6.7.20]
 fn atomic_cas(ptr, expected, new): i64 {
     var ret = 0;
     #ifdef CYRIUS_ARCH_X86

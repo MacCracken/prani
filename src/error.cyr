@@ -19,8 +19,6 @@
 # Error codes (was `enum PraniError`). One per Rust variant, in order.
 # ================================================================
 
-# prani:real-source
-#ifdef PRANI_F32
 var PRANI_ERR_NONE                 = 0;
 var PRANI_ERR_INVALID_TRACT        = (0 - 1);   # vocal tract parameter out of range
 var PRANI_ERR_INVALID_VOCALIZATION = (0 - 2);   # vocalization parameter invalid
@@ -68,12 +66,12 @@ fn prani_err_name(code) {
 
 # ================================================================
 # Allocation (2.2.0, ADR-0008). EVERY allocation prani makes goes through the
-# three helpers below, and each reports a refusal as PRANI_ERR_ALLOC. Before
+# five helpers below, and each reports a refusal as PRANI_ERR_ALLOC. Before
 # 2.2.0 a refused `alloc` returned 0 and prani stored through it (a fault at the
 # null page), a refused `vec_new` returned 0 and prani used it as a vec, and a
 # refused `vec_push` grow exited the process ("vec: alloc failed"). No host can
 # handle any of the three. scripts/check-alloc.sh fails the build if src/ calls
-# `alloc`, `vec_new` or `vec_push` anywhere else.
+# `alloc`, `vec_new`, `vec_push` or another allocating vec function anywhere else.
 #
 # The helpers draw from prani's OWN Allocator, a stdlib vtable (lib/alloc.cyr's
 # 40-byte layout) whose alloc slot is prani_alloc_raw. It serves exactly what the
@@ -150,11 +148,48 @@ fn prani_vec_new() {
     return v;
 }
 
+# prani_vec_with_capacity(n) -- an empty vec with room for `n` elements, so that `n`
+# pushes allocate nothing more (2.4.0). For a buffer whose length is known before it
+# is filled: growing one from prani_vec_new's 16 slots by doubling leaves every
+# smaller copy behind in an arena that frees nothing. PRANI_ERR_ALLOC when it is
+# refused, and PRANI_ERR_INVALID_VOCALIZATION, as prani_vec_push_zeros, for an `n` no
+# vec can hold: the stdlib answers 0 for both.
+#must_use
+fn prani_vec_with_capacity(n) {
+    if (prani_buffer_len_ok(n) == 0) { return PRANI_ERR_INVALID_VOCALIZATION; }
+    var v = vec_with_capacity_a(prani_allocator(), n);
+    if (v == 0) { return PRANI_ERR_ALLOC; }
+    return v;
+}
+
+# prani_vec_reserve(v, n) -- room for `n` more elements in v, so that the next `n`
+# pushes allocate nothing (2.4.0). A grow is one allocation, to the size asked for or
+# to twice the capacity, whichever is more: a buffer extended a little at a time
+# still doubles, as one that is only pushed to does. Returns PRANI_ERR_NONE;
+# PRANI_ERR_ALLOC when the grow is refused; or PRANI_ERR_INVALID_VOCALIZATION for a
+# negative `n` or a length past one vec's limit. `v` is unchanged on an error.
+#must_use
+fn prani_vec_reserve(v, n) {
+    if (v <= 0) { return prani_handle_code(v, PRANI_ERR_INVALID_VOCALIZATION); }   # ADR-0008
+    if (prani_buffer_len_ok(n) == 0) { return PRANI_ERR_INVALID_VOCALIZATION; }
+    # Both terms are within VEC_CAP_MAX here, so this sum cannot wrap.
+    var need = vec_len(v) + n;
+    if (prani_buffer_len_ok(need) == 0) { return PRANI_ERR_INVALID_VOCALIZATION; }
+    if (need <= vec_cap(v)) { return PRANI_ERR_NONE; }
+    var room = vec_cap(v) * 2;
+    if (room > VEC_CAP_MAX) { room = VEC_CAP_MAX; }
+    if (room < need) { room = need; }
+    if (vec_reserve_a(prani_allocator(), v, room - vec_len(v)) < 0) { return PRANI_ERR_ALLOC; }
+    return PRANI_ERR_NONE;
+}
+
 # prani_vec_push(v, x) -- append x, growing through prani's allocator.
 # PRANI_ERR_NONE, or PRANI_ERR_ALLOC when the grow is refused (stdlib vec_push
-# exits the process there). `v` is unchanged on a refusal. A count past
-# VEC_CAP_MAX still ends the process inside the stdlib, so every caller that
-# builds a buffer ranges its count first (prani_buffer_count_ok / _len_ok).
+# exits the process there). `v` is unchanged on a refusal. A push past VEC_CAP_MAX
+# comes back the same way since cyrius 6.7.21; before, it ended the process there.
+# Every caller that builds a buffer still ranges its count first
+# (prani_buffer_count_ok / _len_ok), so that such a count is refused as the bad
+# argument it is, before 2 GB of pushes.
 #must_use
 fn prani_vec_push(v, x) {
     if (vec_push_a(prani_allocator(), v, x) < 0) { return PRANI_ERR_ALLOC; }
@@ -192,11 +227,11 @@ fn prani_is_finite(x) {
 # So the hazard at a clamp site is NaN specifically, not non-finiteness in
 # general. A count has two hazards and neither is negative: NaN lands on 0 and
 # renders a silently EMPTY buffer (audit finding F11), and an overflow lands on
-# i64::MAX and pushes samples until the vec aborts the process. Before cyrius
-# 6.6.8 all of them gave i64::MIN, so a floor check caught them by accident. It
-# catches neither now: a count is ranged in f64, BEFORE the cast, with
-# prani_sample_count_ok or, where the count becomes one buffer,
-# prani_buffer_count_ok.
+# i64::MAX, more samples than any vec holds (pushing towards it ended the process
+# until cyrius 6.7.21). Before cyrius 6.6.8 all of them gave i64::MIN, so a floor
+# check caught them by accident. It catches neither now: a count is ranged in f64,
+# BEFORE the cast, with prani_sample_count_ok or, where the count becomes one
+# buffer, prani_buffer_count_ok.
 #
 # These return 1 for "acceptable" and 0 for "reject", so a call site reads
 #   if (prani_is_finite(x) == 0) { return PRANI_ERR_INVALID_TRACT; }
@@ -300,16 +335,15 @@ fn prani_sample_count_ok(raw) {
 
 # 1 iff `raw`, a sample count still in f64, can be ONE buffer: finite and within
 # [0, VEC_CAP_MAX]. Any path that hands back a whole buffer uses this rather than
-# prani_sample_count_ok, because growing a vec past VEC_CAP_MAX is "vec: capacity
-# overflow" and a process exit no caller can catch, so the refusal has to come
-# before the first push. A stream needs only the wider check: it renders block by
-# block, so its total is not a buffer.
+# prani_sample_count_ok, because no vec grows past VEC_CAP_MAX, and a count that
+# cannot succeed is refused before the first push. A stream needs only the wider
+# check: it renders block by block, so its total is not a buffer.
 #
 # The limit is lib/vec.cyr's own constant, not a copy of it, so this refuses
 # exactly what could never have succeeded. It is not a memory estimate: a buffer
-# at the limit costs ~4 GiB of bump arena. An allocation refused below it is
-# reported as PRANI_ERR_ALLOC since 2.2.0 (ADR-0008); past it, the stdlib still
-# ends the process, which is why this check comes first.
+# at the limit costs 2 GiB of bump arena. An allocation refused below it is
+# reported as PRANI_ERR_ALLOC since 2.2.0 (ADR-0008). Without this check a push past
+# it would be too, since cyrius 6.7.21; before that the stdlib ended the process.
 #must_use
 fn prani_buffer_count_ok(raw) {
     return prani_in_range(raw, 0, pr_from(VEC_CAP_MAX));
@@ -322,6 +356,3 @@ fn prani_buffer_len_ok(n) {
     if (n > VEC_CAP_MAX) { return 0; }
     return 1;
 }
-
-# prani:real-source-end
-#endif

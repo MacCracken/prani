@@ -12,6 +12,25 @@
 # numbers, pre-clone arch-dependent setup) stay in the per-arch
 # peers.
 
+#ifdef CYRIUS_TARGET_LINUX
+# The process's initial stack pointer, as the kernel laid it out at exec: [sp0] = argc, then argv[0]
+# .. argv[argc-1], a NULL, envp[] and its NULL, then the auxv pairs. A COMPILER CONTRACT ON THIS
+# NAME: a Linux executable built by cycc / cycc_aarch64 stores its entry stack pointer here as the
+# first code of its landing, before any global initializer runs (`_x86_landing`; EPARK_ARGS_SP0,
+# src/backend/aarch64/emit.cyr), when the program declares it; an `object;` unit names it in its
+# symbol table and cyrld's `_start` (programs/cyrld.cyr) stores it into every linked module's copy.
+# It stays 0 where no landing ran: a `shared;` / `object;` image loaded by a foreign host, and a
+# `kernel;` image. lib/args.cyr's args_init and lib/io.cyr's getenv read argv and envp through it,
+# and lib/syscalls.cyr's auxv reader (auxv_get, dynlib_read_auxv) the auxv — no /proc, no fd —
+# and fall back to /proc/self/cmdline / environ / auxv when it is 0. Zero, so it is laid out in the
+# image, never stored by initializer code that would erase the landing's value (and
+# lib/syscalls.cyr, which declares enums, cannot be included after a top-level statement, so no
+# ordering puts it behind one). Here because every reader includes this file (through
+# lib/syscalls.cyr) and it must be declared once. Private to the stdlib: never write it (a test
+# zeroes it to drive the /proc fallback). CHANGELOG [6.7.21]
+var _args_sp0 = 0;
+#endif
+
 # ================================================================
 # POSIX *at() family + at-flag / utimensat constants (v6.1.3)
 # ================================================================
@@ -102,11 +121,64 @@ fn sys_renameat(olddirfd, oldpath, newdirfd, newpath): i64 {
 fn sys_fchmodat(dirfd, path, mode, flags): i64 {
     return syscall(SYS_FCHMODAT, dirfd, path, mode, flags);
 }
+# fchmodat2(dirfd, path, mode, flags) — fchmodat whose `flags` the kernel itself reads (Linux 6.6):
+# AT_SYMLINK_NOFOLLOW, and AT_EMPTY_PATH, the only way to chmod the file an O_PATH descriptor names.
+# (Linux's fchmodat takes no flags: sys_fchmodat's are dropped there.) Returns 0 or -errno:
+# -EOPNOTSUPP (-95) for AT_SYMLINK_NOFOLLOW on a symlink, whose mode Linux does not change, and
+# -ENOSYS (-38) on a kernel before 6.6 — fall back to sys_fchmod / sys_fchmodat. Darwin has no
+# fchmodat2 (its fchmodat reads the flags): -78 there. CHANGELOG [6.7.22]
+fn sys_fchmodat2(dirfd, path, mode, flags): i64 {
+    #ifdef CYRIUS_TARGET_MACOS
+    return 0 - 78;
+    #endif
+    #ifndef CYRIUS_TARGET_MACOS
+    return syscall(SYS_FCHMODAT2, dirfd, path, mode, flags);
+    #endif
+}
+# symlinkat(target, dirfd, linkpath) — make `linkpath`, relative to the directory `dirfd` holds (or
+# to the cwd for AT_FDCWD), a symlink whose text is `target`. Returns 0 or -errno. The text is stored
+# as given, never resolved against `dirfd`. CHANGELOG [6.7.22]
+fn sys_symlinkat(target, dirfd, linkpath): i64 {
+    return syscall(SYS_SYMLINKAT, target, dirfd, linkpath);
+}
+# readlinkat(dirfd, path, buf, bufsize) — the text of the symlink `path`, relative to `dirfd`, into
+# `buf`: the bytes written, at most `bufsize` (a longer text is CUT there, with no error) and with NO
+# NUL after them, or -errno (-EINVAL for a name that is not a symlink). CHANGELOG [6.7.22]
+fn sys_readlinkat(dirfd, path, buf, bufsize): i64 {
+    return syscall(SYS_READLINKAT, dirfd, path, buf, bufsize);
+}
+# getcwd(buf, size) — the working directory's absolute path into `buf`, NUL-terminated. Returns its
+# length WITH the NUL (Linux's syscall contract, not libc's pointer), or -errno: -ERANGE (-34) when
+# the path and its NUL do not fit in `size` bytes, -ENOENT (-2) when the directory was removed.
+# Darwin has no getcwd syscall: there it is open(".") and fcntl(F_GETPATH = 50), which fills a
+# MAXPATHLEN (1024) buffer, so the path is checked against `size` before any of it reaches `buf`.
+# CHANGELOG [6.7.22]
+fn sys_getcwd(buf, size): i64 {
+    #ifdef CYRIUS_TARGET_MACOS
+    var path[1024];
+    var fd = sys_open(".", 0, 0);
+    if (fd < 0) { return fd; }
+    var r = sys_fcntl(fd, 50, &path);               # F_GETPATH
+    sys_close(fd);
+    if (r < 0) { return r; }
+    var n = 0;
+    while (load8(&path + n) != 0) { n = n + 1; }
+    n = n + 1;
+    if (size < n) { return 0 - 34; }                # ERANGE
+    if (buf == 0) { return 0 - 14; }                # EFAULT
+    var i = 0;
+    while (i < n) { store8(buf + i, load8(&path + i)); i = i + 1; }
+    return n;
+    #endif
+    #ifndef CYRIUS_TARGET_MACOS
+    return syscall(SYS_GETCWD, buf, size);
+    #endif
+}
 # utimensat(dirfd, path, times, flags) — set atime/mtime (NULL times = now; UTIME_OMIT to skip one).
 # Darwin has NO utimensat syscall (absent from MacOSX.sdk sys/syscall.h — only
 # setattrlist/setattrlistat exist). No in-tree consumer sets file times on macOS,
 # so rather than emit an unrouted svc 280 (→ garbage/SIGSYS) we return -ENOSYS
-# (Darwin 78) on the macОS build; a setattrlist(2)-based emulation is deferred
+# (Darwin 78) on the macOS build; a setattrlist(2)-based emulation is deferred
 # until a consumer needs it. The two-#ifdef form keeps syscall(280) out of the
 # Mach-O emit entirely (no "syscall not routed" warning). The arch-Linux ESYSXLAT
 # maps 280→88 (utimensat); only the Darwin syscall table lacks it.
@@ -141,6 +213,14 @@ fn sys_utimensat(dirfd, path, times, flags): i64 {
 # Close a file descriptor.
 fn sys_close(fd): i64 {
     return syscall(SYS_CLOSE, fd);
+}
+
+# Duplicate `fd` onto the lowest free descriptor. Returns the new fd (it shares the file offset
+# and status flags, and FD_CLOEXEC is clear on it), or -errno. One definition covers x86-Linux
+# (32), aarch64-Linux (23) and both Macs (each routes to Darwin dup 41); Windows and agnos are
+# standalone peers with their own. Through 6.7.19 only agnos had it. CHANGELOG [6.7.20]
+fn sys_dup(fd): i64 {
+    return syscall(SYS_DUP, fd);
 }
 
 # Read bytes from fd into buffer. Returns bytes read.
@@ -232,6 +312,17 @@ fn sys_exit_group(code): i64 {
 # CHANGELOG [6.5.7]
 fn sys_chdir(path): i64 {
     return syscall(SYS_CHDIR, path);
+}
+
+# Make the directory `fd` holds open the working directory. Returns 0, or -errno (-ENOTDIR for
+# an fd that is not a directory). Entering a directory by descriptor never re-resolves a path,
+# so a tree walker can run a command inside a directory it reached by fd without a symlink swap
+# in between (`find -execdir`'s model). x86-Linux and macOS-x86 issue 81 (the Mach-O backend
+# renumbers to Darwin 13); aarch64-Linux issues the private alias 1050 → native 50, which a raw
+# 50 cannot reach (the x86-compat listen row eats it); arm64-macOS issues 1050 too (→ Darwin 13).
+# cx answers -38 (cxvm serves no 81); Windows and agnos decline with -38. CHANGELOG [6.7.20]
+fn sys_fchdir(fd): i64 {
+    return syscall(SYS_FCHDIR, fd);
 }
 
 # execve: replace process image. argv and envp are null-terminated
@@ -484,6 +575,86 @@ fn sys_umount2(target, flags): i64 {
     #endif
     #ifndef CYRIUS_TARGET_MACOS
     return syscall(SYS_UMOUNT2, target, flags);
+    #endif
+}
+
+# ── 6.7.20: the fd-based mount API (Linux 5.2+). mount(2) resolves its target path again at
+# call time, so a check-then-mount has a window between the check and the mount and follows a
+# symlinked ancestor of the target; these calls build the mount on file descriptors and attach
+# it to a directory fd the caller opened and checked (yukti's 2.4.1 audit, I024 / I163). Darwin
+# has none of it, so each declines with -78 there and 428-432 never reach the Mach-O emit; the
+# PE and agnos peers decline with -38. CHANGELOG [6.7.20]
+#
+# MountApi: the flag and command words these calls take, from <linux/mount.h>. Every peer names
+# them, so portable source compiles everywhere. OPEN_TREE_CLOEXEC is Linux's O_CLOEXEC on both
+# arches; the macOS arm declines, so it never reaches Darwin (whose O_CLOEXEC differs).
+enum MountApi {
+    FSOPEN_CLOEXEC = 1;
+    FSMOUNT_CLOEXEC = 1;
+    FSCONFIG_SET_FLAG = 0;
+    FSCONFIG_SET_STRING = 1;
+    FSCONFIG_CMD_CREATE = 6;
+    MOUNT_ATTR_RDONLY = 1;
+    MOUNT_ATTR_NOSUID = 2;
+    MOUNT_ATTR_NODEV = 4;
+    MOUNT_ATTR_NOEXEC = 8;
+    MOVE_MOUNT_F_EMPTY_PATH = 4;
+    OPEN_TREE_CLONE = 1;
+    OPEN_TREE_CLOEXEC = 524288;
+}
+
+# Clone or open the mount at `dfd` / `path` as an fd. `flags`: OPEN_TREE_CLONE (a detached copy
+# to attach with sys_move_mount; needs CAP_SYS_ADMIN), OPEN_TREE_CLOEXEC, AT_* lookup flags.
+fn sys_open_tree(dfd, path, flags): i64 {
+    #ifdef CYRIUS_TARGET_MACOS
+    return 0 - 78;
+    #endif
+    #ifndef CYRIUS_TARGET_MACOS
+    return syscall(SYS_OPEN_TREE, dfd, path, flags);
+    #endif
+}
+
+# Move (or attach a detached) mount from `from_dfd` / `from_path` onto `to_dfd` / `to_path`.
+# MOVE_MOUNT_F_EMPTY_PATH takes the mount fd itself as the source (`from_path` = "").
+fn sys_move_mount(from_dfd, from_path, to_dfd, to_path, flags): i64 {
+    #ifdef CYRIUS_TARGET_MACOS
+    return 0 - 78;
+    #endif
+    #ifndef CYRIUS_TARGET_MACOS
+    return syscall(SYS_MOVE_MOUNT, from_dfd, from_path, to_dfd, to_path, flags);
+    #endif
+}
+
+# Open a filesystem context for `fsname` (e.g. "tmpfs"). `flags`: FSOPEN_CLOEXEC. Returns the
+# context fd for sys_fsconfig / sys_fsmount, or -errno.
+fn sys_fsopen(fsname, flags): i64 {
+    #ifdef CYRIUS_TARGET_MACOS
+    return 0 - 78;
+    #endif
+    #ifndef CYRIUS_TARGET_MACOS
+    return syscall(SYS_FSOPEN, fsname, flags);
+    #endif
+}
+
+# Configure the filesystem context `fd`: `cmd` FSCONFIG_SET_FLAG (`key`), FSCONFIG_SET_STRING
+# (`key` = `value`), FSCONFIG_CMD_CREATE (make the superblock). Returns 0 or -errno.
+fn sys_fsconfig(fd, cmd, key, value, aux): i64 {
+    #ifdef CYRIUS_TARGET_MACOS
+    return 0 - 78;
+    #endif
+    #ifndef CYRIUS_TARGET_MACOS
+    return syscall(SYS_FSCONFIG, fd, cmd, key, value, aux);
+    #endif
+}
+
+# Make a detached mount of the created context `fd`. `flags`: FSMOUNT_CLOEXEC; `attr_flags`:
+# MOUNT_ATTR_*. Returns the mount fd to attach with sys_move_mount, or -errno.
+fn sys_fsmount(fd, flags, attr_flags): i64 {
+    #ifdef CYRIUS_TARGET_MACOS
+    return 0 - 78;
+    #endif
+    #ifndef CYRIUS_TARGET_MACOS
+    return syscall(SYS_FSMOUNT, fd, flags, attr_flags);
     #endif
 }
 
@@ -1051,12 +1222,22 @@ fn sys_truncate(path, length): i64 {
 # Darwin's struct statfs64 is 2168 bytes and starts with a **32-bit** f_bsize. Both layouts
 # were read off real hardware (pi + the x86 host; ecb + ach), not from a header quote.
 # STATFS_BUFSZ is the max of both, the same "one buffer contract" STAT_BUFSZ = 144 uses.
+# STATFS_FILES / STATFS_FFREE (the inode total and free count `df -i` prints) and
+# STATFS_FRSIZE (the fragment size `df` counts blocks in) are named on every peer, so a
+# consumer never hardcodes them. Darwin's f_files / f_ffree are u64 at 32 / 40 (read off ecb
+# and ach: offsetof and the values agree with libc statfs() and `df -i`). Darwin has NO
+# f_frsize — its statvfs() reports statfs's f_bsize as f_frsize (4096 on both Macs) — so
+# STATFS_FRSIZE is STATFS_BSIZE there, a uint32: read it through statfs_frsize(), NOT load64.
+# CHANGELOG [6.7.20]
 #ifdef CYRIUS_TARGET_MACOS
 enum Statfs {
     STATFS_BSIZE = 0;       # uint32 — use statfs_bsize(), NOT load64
     STATFS_BLOCKS = 8;
     STATFS_BFREE = 16;
     STATFS_BAVAIL = 24;
+    STATFS_FILES = 32;
+    STATFS_FFREE = 40;
+    STATFS_FRSIZE = 0;      # no f_frsize on Darwin: f_bsize — use statfs_frsize(), NOT load64
     STATFS_BUFSZ = 2176;    # sizeof(struct statfs64) = 2168, rounded to 8
 }
 #endif
@@ -1066,6 +1247,9 @@ enum Statfs {
     STATFS_BLOCKS = 16;
     STATFS_BFREE = 24;
     STATFS_BAVAIL = 32;
+    STATFS_FILES = 40;
+    STATFS_FFREE = 48;
+    STATFS_FRSIZE = 72;     # after f_fsid (56) and f_namelen (64); use statfs_frsize()
     STATFS_BUFSZ = 2176;    # Linux needs 120; the contract is the max of both peers
 }
 #endif
@@ -1091,6 +1275,21 @@ fn statfs_bsize(buf): i64 {
     #endif
     #ifndef CYRIUS_TARGET_MACOS
     return load64(buf + STATFS_BSIZE);
+    #endif
+}
+
+# f_frsize — the fragment size `df` counts f_blocks / f_bfree / f_bavail in — out of a
+# filled statfs buffer, at the right width for this target. Darwin has no f_frsize, so it is
+# f_bsize there (a uint32, as statfs_bsize reads it; Darwin's statvfs() answers the same).
+# Linux fills f_frsize at 72; a kernel that leaves it 0 falls back to f_bsize, as df does.
+fn statfs_frsize(buf): i64 {
+    #ifdef CYRIUS_TARGET_MACOS
+    return load32(buf + STATFS_FRSIZE);
+    #endif
+    #ifndef CYRIUS_TARGET_MACOS
+    var fr = load64(buf + STATFS_FRSIZE);
+    if (fr == 0) { return statfs_bsize(buf); }
+    return fr;
     #endif
 }
 
@@ -1135,6 +1334,35 @@ fn sys_nanosleep(req, rem): i64 {
     #endif
     #ifndef CYRIUS_TARGET_MACOS
     return syscall(SYS_NANOSLEEP, req, rem);
+    #endif
+}
+
+# clock_gettime(clk, ts) — the time on clock `clk` into the struct timespec at `ts` ({ i64 tv_sec;
+# i64 tv_nsec }, 16 bytes). Returns 0, or -errno. `clk` is LINUX's id on every target: 0
+# CLOCK_REALTIME, 1 CLOCK_MONOTONIC, 5 CLOCK_REALTIME_COARSE, ... For elapsed time call
+# sys_clock_monotonic_ns (lib/syscalls.cyr), which every target has, Windows and agnos included.
+#
+# ⚠ macOS: 228 is no syscall there. Both Mach-O backends reroute it, and both RETURN nanoseconds and
+# leave no Linux timespec at `ts` (arm64 writes nothing, x86 a struct timeval), so this arm fills
+# `ts` from the returned value. Darwin numbers its clocks differently (its CLOCK_MONOTONIC is 6; 1
+# is no clock: arm64 answers 0), so the id is mapped too: the wall clocks (0, 5) read Darwin's 0, the
+# monotonic ones (1, 4 RAW, 6 COARSE, 7 BOOTTIME) its 4 (mach continuous time), and an id with no
+# Darwin clock here (the CPU-time clocks 2 and 3, ...) is -EINVAL (-22), as Linux answers an unknown
+# one. CHANGELOG [6.7.22]
+fn sys_clock_gettime(clk, ts): i64 {
+    #ifdef CYRIUS_TARGET_MACOS
+    var id = 0 - 1;
+    if (clk == 0 || clk == 5) { id = 0; }
+    if (clk == 1 || clk == 4 || clk == 6 || clk == 7) { id = 4; }
+    if (id < 0) { return 0 - 22; }                  # EINVAL
+    if (ts == 0) { return 0 - 14; }                 # EFAULT
+    var ns = syscall(SYS_CLOCK_GETTIME, id, ts);
+    store64(ts, ns / 1000000000);
+    store64(ts + 8, ns % 1000000000);
+    return 0;
+    #endif
+    #ifndef CYRIUS_TARGET_MACOS
+    return syscall(SYS_CLOCK_GETTIME, clk, ts);
     #endif
 }
 

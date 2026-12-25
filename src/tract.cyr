@@ -36,10 +36,7 @@
 # ================================================================
 # Non-integer literal constants (IEEE-754 hex; decimals in comments).
 # ================================================================
-# prani:real-source
 #ifdef PRANI_F32
-#ifdef PRANI_F32
-
 var PR_TR_1_3   = 0x3FA66666;           # 1.3   F4 estimate multiplier
 var PR_TR_1_5   = 0x3FC00000;           # 1.5   F5 estimate multiplier
 var PR_TR_1_2   = 0x3F99999A;           # 1.2   B4 estimate multiplier
@@ -181,13 +178,18 @@ fn crtract_options_new(subharmonic_amp, perturbation_scale) {
 #   phase        : running phase accumulator (sample-accurate across blocks)
 #   dc_blocker   : DcBlocker ptr (applied to all synthesis output)
 #   noise_filter : naad BiquadFilter ptr for noise shaping, or 0 (== None)
+#   clock        : samples rendered so far, the raw oscillators' time (ADR-0009)
+#   glottal      : svara GlottalSource ptr of a laryngeal or syringeal tract, which
+#                  every voiced render restarts, or 0 (2.4.0, crtract_glottal_start).
+#                  Not state: no render reads what another left in it, so it is not
+#                  serialized.
 # serde RESTORED via crtract_to_json / crtract_from_json_str (below): the
 # reconstructable state roundtrips; the opaque svara tract is rebuilt from params.
 # ================================================================
 #derive(accessors)
 struct CreatureTract {
     tract; params; rng; sample_rate; phase; dc_blocker; noise_filter;
-    clock;
+    clock; glottal;
 }
 
 # crtract_in_band(est, below, nyquist) -- a formant kept inside the band. svara
@@ -342,6 +344,15 @@ fn crtract_new(params, sample_rate) {
     var dcb = dcblocker_new();
     if (prani_is_err(dcb) == 1) { return dcb; }
     DcBlocker_set_r(dcb, crtract_pole_at_rate(DcBlocker_r(dcb), sample_rate));   # ADR-0014
+    # 2.4.0: the voiced apparatuses' glottal source, made here and not at the first
+    # render, so that it lives in the arena the tract does: a caller may route `alloc`
+    # to one of its own around a render and take it back. The pitch is any svara takes;
+    # every render sets its own.
+    var glottal = 0;
+    if (SpeciesParams_apparatus(params) <= PRANI_APP_SYRINGEAL) {
+        glottal = crtract_glottal_new(pr_from(100), sample_rate, params, 0);
+        if (svara_is_err(glottal) == 1) { return prani_from_svara(glottal); }
+    }
     CreatureTract_set_tract(self, tract);
     CreatureTract_set_params(self, params);
     CreatureTract_set_rng(self, rng);
@@ -350,6 +361,7 @@ fn crtract_new(params, sample_rate) {
     CreatureTract_set_dc_blocker(self, dcb);
     CreatureTract_set_noise_filter(self, noise_filter);
     CreatureTract_set_clock(self, 0);
+    CreatureTract_set_glottal(self, glottal);
     return self;
 }
 
@@ -693,14 +705,36 @@ fn crtract_excitation_scale(b, g, q) {
 }
 
 # crtract_glottal_new(clamped_f0, sr, params, pert) -- the glottal source both
-# voiced paths share: svara's source at the species' breathiness, jitter and
-# shimmer (jitter/shimmer scaled by the block's perturbation, clamped to
-# 0.05/0.1 as the oracle does), with the breathiness converted for the
-# excitation level above. Returns the source, or svara's negative error code.
-# The caller multiplies every sample by crtract_excitation_scale(b, g).
+# voiced paths share: svara's source with crtract_glottal_set's settings. Returns the
+# source, or svara's negative error code. The caller multiplies every sample by
+# crtract_excitation_scale(b, g).
 fn crtract_glottal_new(clamped_f0, sr, params, pert) {
     var glottal = svara_glottal_new(pr_to64(clamped_f0), pr_to64(sr));
     if (svara_is_err(glottal) == 1) { return glottal; }
+    return crtract_glottal_set(glottal, sr, params, pert);
+}
+
+# crtract_glottal_start(self, clamped_f0, sr, params, pert) -- the source for one
+# voiced render, at its first sample: exactly crtract_glottal_new's, in the storage the
+# tract has (2.4.0). The oracle builds a new source for every 20 ms block, and so did
+# prani, which kept 560 bytes of svara's per block in an arena that frees nothing.
+# svara_glottal_restart (svara 3.15.0) puts a source where a new one starts and
+# allocates nothing. A tract without one, a bee's asked for a laryngeal render, still
+# gets a new source per call. Returns the source, or svara's negative error code.
+fn crtract_glottal_start(self, clamped_f0, sr, params, pert) {
+    var glottal = CreatureTract_glottal(self);
+    if (glottal == 0) { return crtract_glottal_new(clamped_f0, sr, params, pert); }
+    var rc = svara_glottal_restart(glottal, pr_to64(clamped_f0));
+    if (svara_is_err(rc) == 1) { return rc; }
+    return crtract_glottal_set(glottal, sr, params, pert);
+}
+
+# crtract_glottal_set(glottal, sr, params, pert) -- the settings of a voiced render, on
+# a source at its first sample: the species' breathiness, jitter and shimmer
+# (jitter/shimmer scaled by the block's perturbation, clamped to 0.05/0.1 as the oracle
+# does), with the breathiness converted for the excitation level above. Returns the
+# source.
+fn crtract_glottal_set(glottal, sr, params, pert) {
     var b = pr_clamp(SpeciesParams_breathiness(params), 0, PR_ONE);
     var q = crtract_noise_scale(sr);   # ADR-0014
     svara_glottal_set_breathiness(glottal, pr_to64(crtract_svara_breathiness(b, crtract_pulse_peak(glottal), q)));
@@ -723,12 +757,22 @@ fn crtract_pitch_ok(f0, sr) {
     return pr_lt(pr_abs(f0), pr_mul(sr, PR_HALF));
 }
 
+# crtract_begin(out, num_samples) -- empty the caller's `out` and make room for the
+# whole render in it, once (2.4.0), after the render's own checks and before its first
+# sample: a refusal leaves the tract where it was. A vec that already has the room, as
+# a reused block vec does, allocates nothing. Returns PRANI_ERR_NONE or a negative error.
+#must_use
+fn crtract_begin(out, num_samples) {
+    vec_truncate(out, 0);
+    return prani_vec_reserve(out, num_samples);
+}
+
 # synthesize_laryngeal -- glottal source through the vocal tract (mammals).
 # Returns a vec (heap ptr) on success or a negative PRANI_ERR_* on failure.
 #
 # 2.0.5 guards: f0 finite, num_samples in range, both option fields finite (see the
 # INPUT RANGES block). A non-finite f0 was already reported on THIS path -- the
-# clamp passes NaN through and svara_glottal_new refuses it (measured: an error,
+# clamp passes NaN through and svara refuses it (measured: an error,
 # not a NaN buffer) -- so the guard changes only which code comes back
 # (PRANI_ERR_INVALID_TRACT, prani's own parameter, rather than PRANI_ERR_SVARA)
 # and makes the contract the same on all five apparatus paths, four of which had
@@ -759,13 +803,14 @@ fn crtract_synthesize_laryngeal_into(self, f0, num_samples, options, out) {
 
     # non-stationary perturbation: jitter/shimmer scaled by block intensity, and
     # the excitation at the oracle's level (see THE EXCITATION LEVEL above).
-    var glottal = crtract_glottal_new(clamped_f0, sr, params, pert);
+    var glottal = crtract_glottal_start(self, clamped_f0, sr, params, pert);
     if (svara_is_err(glottal) == 1) { return prani_from_svara(glottal); }
     var k = crtract_excitation_scale(pr_clamp(SpeciesParams_breathiness(params), 0, PR_ONE),
       crtract_pulse_peak(glottal), crtract_noise_scale(sr));   # ADR-0014
 
     var output = out;
-    vec_truncate(output, 0);
+    var room = crtract_begin(output, num_samples);
+    if (room < 0) { return room; }   # PRANI_ERR_ALLOC (2.2.0)
     if (pr_gt(sub_amp, 0)) {
         # inject subharmonics into excitation before tract filtering, so the
         # formant resonances shape the subharmonic energy.
@@ -849,9 +894,10 @@ fn crtract_synthesize_syringeal_into(self, f0, num_samples, options, out) {
     if (crtract_pitch_ok(top_f0, sr) == 0) { return PRANI_ERR_INVALID_TRACT; }
 
     var output = out;
-    vec_truncate(output, 0);
+    var room = crtract_begin(output, num_samples);
+    if (room < 0) { return room; }   # PRANI_ERR_ALLOC (2.2.0)
     if (pr_le(clamped_f0, pr_from(2000))) {
-        var glottal = crtract_glottal_new(clamped_f0, sr, params, pert);
+        var glottal = crtract_glottal_start(self, clamped_f0, sr, params, pert);
         if (svara_is_err(glottal) == 1) { return prani_from_svara(glottal); }
         var k = crtract_excitation_scale(pr_clamp(SpeciesParams_breathiness(params), 0, PR_ONE),
           crtract_pulse_peak(glottal), crtract_noise_scale(sr));   # ADR-0014
@@ -925,7 +971,8 @@ fn crtract_synthesize_noise_into(self, num_samples, out) {
         return PRANI_ERR_SYNTHESIS_FAILED;
     }
     var output = out;
-    vec_truncate(output, 0);
+    var room = crtract_begin(output, num_samples);
+    if (room < 0) { return room; }   # PRANI_ERR_ALLOC (2.2.0)
     var rng = CreatureTract_rng(self);
     var q = crtract_noise_scale(CreatureTract_sample_rate(self));   # ADR-0014
     var i = 0;
@@ -978,7 +1025,8 @@ fn crtract_synthesize_stridulatory_into(self, f0, num_samples, options, out) {
     var h2_gain = PR_TR_0_3;
     if (crtract_pitch_ok(pr_mul(f0, PR_TWO), sr) == 0) { h2_gain = 0; }
     var output = out;
-    vec_truncate(output, 0);
+    var room = crtract_begin(output, num_samples);
+    if (room < 0) { return room; }   # PRANI_ERR_ALLOC (2.2.0)
 
     if (pr_gt(f0, pr_from(1000))) {
         # cricket-style discrete pulse-train chirps.
@@ -1090,7 +1138,8 @@ fn crtract_synthesize_vibratile_into(self, f0, num_samples, out) {
     if (crtract_pitch_ok(pr_mul(f0, PR_TWO), sr) == 0) { h2_gain = 0; }
     var mod_rate = pr_mul(f0, PR_TR_0_5);
     var output = out;
-    vec_truncate(output, 0);
+    var room = crtract_begin(output, num_samples);
+    if (room < 0) { return room; }   # PRANI_ERR_ALLOC (2.2.0)
     #ifdef PRANI_F32
     # ADR-0010: the time and the phase in f64.
     var sr64 = pr_to64(sr);
@@ -1182,7 +1231,7 @@ fn crtract_synthesize_into(self, f0, num_samples, options, out) {
 # `stream_fill_buffer` retained per call -- 24 B of header plus six geometric
 # grows to reach 512 slots. On a bump arena that never frees, that is ~757 KB/s
 # for the life of the process on a path advertised for audio callbacks. A caller
-# that hoists ONE vec and reuses it pays the grows once: after the first call its
+# that hoists ONE vec and reuses it pays for its room once: after the first call its
 # capacity already covers the block, so `vec_truncate` + pushes allocate nothing.
 #
 # The wrappers are NOT deprecated -- a caller that wants a fresh buffer per call
@@ -1191,7 +1240,7 @@ fn crtract_synthesize_into(self, f0, num_samples, options, out) {
 # Renders num_samples for this tract's apparatus into a fresh vec; a vec or a negative error.
 #must_use
 fn crtract_synthesize(self, f0, num_samples, options) {
-    var out = prani_vec_new();
+    var out = prani_vec_with_capacity(0);   # crtract_begin makes the room
     if (out < 0) { return out; }   # PRANI_ERR_ALLOC (2.2.0)
     return crtract_synthesize_into(self, f0, num_samples, options, out);
 }
@@ -1199,7 +1248,7 @@ fn crtract_synthesize(self, f0, num_samples, options) {
 # Laryngeal render into a fresh vec; a vec or a negative error.
 #must_use
 fn crtract_synthesize_laryngeal(self, f0, num_samples, options) {
-    var out = prani_vec_new();
+    var out = prani_vec_with_capacity(0);   # crtract_begin makes the room
     if (out < 0) { return out; }   # PRANI_ERR_ALLOC (2.2.0)
     return crtract_synthesize_laryngeal_into(self, f0, num_samples, options, out);
 }
@@ -1207,7 +1256,7 @@ fn crtract_synthesize_laryngeal(self, f0, num_samples, options) {
 # Syringeal render into a fresh vec; a vec or a negative error.
 #must_use
 fn crtract_synthesize_syringeal(self, f0, num_samples, options) {
-    var out = prani_vec_new();
+    var out = prani_vec_with_capacity(0);   # crtract_begin makes the room
     if (out < 0) { return out; }   # PRANI_ERR_ALLOC (2.2.0)
     return crtract_synthesize_syringeal_into(self, f0, num_samples, options, out);
 }
@@ -1215,7 +1264,7 @@ fn crtract_synthesize_syringeal(self, f0, num_samples, options) {
 # Noise-only render into a fresh vec; a vec or a negative error.
 #must_use
 fn crtract_synthesize_noise(self, num_samples) {
-    var out = prani_vec_new();
+    var out = prani_vec_with_capacity(0);   # crtract_begin makes the room
     if (out < 0) { return out; }   # PRANI_ERR_ALLOC (2.2.0)
     return crtract_synthesize_noise_into(self, num_samples, out);
 }
@@ -1223,7 +1272,7 @@ fn crtract_synthesize_noise(self, num_samples) {
 # Stridulatory render into a fresh vec; a vec or a negative error.
 #must_use
 fn crtract_synthesize_stridulatory(self, f0, num_samples, options) {
-    var out = prani_vec_new();
+    var out = prani_vec_with_capacity(0);   # crtract_begin makes the room
     if (out < 0) { return out; }   # PRANI_ERR_ALLOC (2.2.0)
     return crtract_synthesize_stridulatory_into(self, f0, num_samples, options, out);
 }
@@ -1231,7 +1280,7 @@ fn crtract_synthesize_stridulatory(self, f0, num_samples, options) {
 # Vibratile render into a fresh vec; a vec or a negative error.
 #must_use
 fn crtract_synthesize_vibratile(self, f0, num_samples) {
-    var out = prani_vec_new();
+    var out = prani_vec_with_capacity(0);   # crtract_begin makes the room
     if (out < 0) { return out; }   # PRANI_ERR_ALLOC (2.2.0)
     return crtract_synthesize_vibratile_into(self, f0, num_samples, out);
 }
@@ -1239,7 +1288,7 @@ fn crtract_synthesize_vibratile(self, f0, num_samples) {
 # Cat purr render into a fresh vec; a vec or a negative error.
 #must_use
 fn crtract_synthesize_purr(self, num_samples, purr_f0) {
-    var out = prani_vec_new();
+    var out = prani_vec_with_capacity(0);   # crtract_begin makes the room
     if (out < 0) { return out; }   # PRANI_ERR_ALLOC (2.2.0)
     return crtract_synthesize_purr_into(self, num_samples, purr_f0, out);
 }
@@ -1281,7 +1330,8 @@ fn crtract_synthesize_purr_into(self, num_samples, purr_f0, out) {
     var inc64 = f64_div(pr_to64(purr_f0), pr_to64(sr));
     #endif
     var output = out;
-    vec_truncate(output, 0);
+    var room = crtract_begin(output, num_samples);
+    if (room < 0) { return room; }   # PRANI_ERR_ALLOC (2.2.0)
     var i = 0;
     while (i < num_samples) {
         #ifdef PRANI_F32
@@ -1439,6 +1489,3 @@ fn crtract_reset(self) {
     CreatureTract_set_clock(self, 0);
     dcblocker_reset(CreatureTract_dc_blocker(self));
 }
-
-# prani:real-source-end
-#endif

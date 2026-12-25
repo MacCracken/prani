@@ -72,9 +72,10 @@ ADR to repair the oracle itself: six render defects that parity had carried over
 faithfully, five of them making the audio depend on where a render was cut.
 
 0010 is roadmap 2.3.0. It adds a second float format rather than replacing the first:
-the f64 build stays 2.2.1's arithmetic, bit for bit, and an f32 build is one define
-away. It also states the bar the f32 build is held to: accuracy against the f64 build,
-not the Rust's f32 bits, since the Rust defined what prani does and not its numbers.
+f64 stays the default, and an f32 build is one define away. It also states the bar the
+f32 build is held to: accuracy against the f64 build, not the Rust's f32 bits, since the
+Rust defined what prani does and not its numbers. Through 2.3.3 the f64 build compiled a
+generated copy of the source; since 2.4.0 both builds compile the source itself.
 
 0011 and 0012 are roadmap 2.3.x, the two decisions the 2.2.1 sweep deferred, settled by
 ADR-0010's bar of accuracy over the Rust's numbers. 0011 refuses a pitch at or past

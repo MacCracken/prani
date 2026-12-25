@@ -21,8 +21,9 @@ oracle kept in git history, not the build — nothing in CI or the release runs
 
   ```sh
   CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
-  curl -sSf "https://raw.githubusercontent.com/MacCracken/cyrius/$CYRIUS_VERSION/scripts/install.sh" | \
-    CYRIUS_VERSION="$CYRIUS_VERSION" sh
+  curl -sSf --retry 5 --retry-all-errors -o /tmp/cyrius-install.sh \
+    "https://raw.githubusercontent.com/MacCracken/cyrius/$CYRIUS_VERSION/scripts/install.sh"
+  CYRIUS_VERSION="$CYRIUS_VERSION" sh /tmp/cyrius-install.sh
   ```
 
   The installer is fetched at the pinned tag too, not from `main`, so an unchanged
@@ -40,7 +41,7 @@ cyrius build src/main.cyr build/prani    # compile (the f64 build)
 cyrius test                              # every tests/*.tcyr, f64 build
 cyrius test -D PRANI_F32                 # every tests/*.tcyr, f32 build
 cyrius test tests/voice.tcyr             # one suite
-sh scripts/gen-f64.sh                    # regenerate src/f64/ from src/ (after any src/ edit)
+sh scripts/check-format.sh               # src/ computes through src/real.cyr's primitives
 cyrius distlib                           # regenerate dist/prani.cyr from [lib].modules
 ```
 
@@ -55,18 +56,19 @@ so both are tested, and both must pass.
   primitives are what make one source compile in either. A constant is a pair:
   `#ifdef PRANI_F32` with its f32 bits, `#else` with its f64 bits, each from the same
   decimal.
-- **Write a compare as a bare truth value**: `if (pr_lt(a, b))`. After an `#inline`
-  replay, cycc 6.7.18 does not fuse `== 1` into the branch, which cost 2x on a clamp.
-  **Negate one with `== 0`**, `if (pr_ge(a, b) == 0)`, never `!`: cycc 6.7.2, the
-  consumers' floor, miscompiles `!` on a float builtin's result.
+- **Write a compare as a bare truth value**, `if (pr_lt(a, b))`, and negate one with
+  `== 0` or `!`. On cyrius 6.7.24 each form costs the same number of instructions, to
+  within 1 %. Through 2.3.3 `== 1` cost 2x on a clamp, and cycc 6.7.2, the consumers'
+  floor then, miscompiled `!` on a float compare's result.
 - **svara, naad, hisab and bayan are f64 in both builds.** Widen a real into them
   with `pr_to64`, and narrow what comes back with `pr_of64`. A missed crossing
   compiles: the f32 suites are what find it.
 - **An oscillator's time and phase are f64** in the f32 build: `pr_time(n, sr64)` and
   `pr_sinw(w64, t)` in an `#ifdef PRANI_F32` arm, with the f64 arm left as it was.
-- **The f64 build compiles `src/f64/`**, which `scripts/gen-f64.sh` writes from
-  `src/`. Never edit `src/f64/`. Regenerate after every `src/` edit, then run
-  `cyrius distlib`. A module with no arithmetic has no twin and needs no guard.
+- **`sh scripts/check-format.sh` refuses an f64 value in the code both builds
+  compile**: an `f64_*` call, an `F64_*` constant or a raw 16-digit literal in `src/`
+  outside `#ifdef PRANI_F32`. CI runs it. A line that means f64 in both builds, svara's
+  or naad's units, says so in a trailing comment that starts `f64-ok:`.
 - **A test states an expected real as the f64 value it should be.** Compare a real
   with `assert_real(actual, expected, ulps, msg)` (`tests/realt.cyr`): exact in the
   f64 build, and within `ulps` in the f32 build, where `ulps` is the measured error
@@ -93,12 +95,12 @@ things to know about it:
   you run more than one at a time, serialize them: `flock /tmp/prani-build.lock cyrius …`.
 
 CI runs gates **around** the audit that the audit itself does not, added across
-2.0.4, 2.0.6, 2.0.11, 2.2.0 and 2.3.0. The audit runs the f64 build only. Run these
+2.0.4, 2.0.6, 2.0.11, 2.2.0, 2.3.0 and 2.4.0. The audit runs the f64 build only. Run these
 before you push, or the PR fails on something green locally:
 
 ```sh
 cyrius test -D PRANI_F32                         # every suite, f32 build
-sh scripts/gen-f64.sh --check                    # src/f64/ must match src/
+sh scripts/check-format.sh                       # arithmetic goes through src/real.cyr
 cyrius distlib && git diff --exit-code -- dist/  # bundle coherence: dist/ must match src/
 PRANI_FORMAT=f64 sh scripts/run-examples.sh      # fmt + lint + build + run all five docs/examples/
 PRANI_FORMAT=f32 sh scripts/run-examples.sh      # and again, built for f32
@@ -132,12 +134,15 @@ benchmark warning below.
   Deserializers must reject input that does not parse
   ([ADR-0002](docs/adr/0002-deserializers-report-parse-failure.md)).
 - **No panics, no unchecked dereferences, no raw allocation.** Allocate only through
-  `prani_alloc` / `prani_vec_new` / `prani_vec_push` (`src/error.cyr`), check the
+  `src/error.cyr`'s helpers (`prani_alloc`, `prani_vec_new`,
+  `prani_vec_with_capacity`, `prani_vec_push`, `prani_vec_reserve`), check the
   result, and pass `PRANI_ERR_ALLOC` on
   ([ADR-0008](docs/adr/0008-a-refused-allocation-is-reported.md)). Raw `alloc()`
   returns 0 on exhaustion and `vec_push` exits the process, and
   `scripts/check-alloc.sh` fails CI on either. A new allocating path also needs a
-  case in `tests/allocrefused.tcyr`.
+  case in `tests/allocrefused.tcyr`. **When a length is known, take its room first**:
+  a buffer that grows by doubling leaves every size it passed through in an arena
+  that frees nothing.
 - **Structured logging via `src/logging.cyr`** (`prani_log_info` / `_warn` /
   `_error` / `_debug` / `_fatal`, sakshi-backed) — never a raw write.
 - **Float literals**: integers via `f64_from(n)`; non-integers as a module-top
@@ -225,4 +230,5 @@ If `git show` cannot find the tag, your clone is shallow — `git fetch --tags -
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under GPL-3.0.
+By contributing, you agree that your contributions will be licensed under
+GPL-3.0-only: version 3 of the License only.

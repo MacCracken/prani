@@ -11,23 +11,15 @@
 
 include "src/real.cyr"
 include "src/error.cyr"
-include "src/f64/error.cyr"
 include "src/logging.cyr"
 include "src/rng.cyr"
-include "src/f64/rng.cyr"
 include "src/dsp.cyr"
-include "src/f64/dsp.cyr"
 include "src/vocalization.cyr"
 include "src/sequence.cyr"
-include "src/f64/sequence.cyr"
 include "src/species.cyr"
-include "src/f64/species.cyr"
 include "src/bridge.cyr"
-include "src/f64/bridge.cyr"
 include "src/tract.cyr"
-include "src/f64/tract.cyr"
 include "src/voice.cyr"
-include "src/f64/voice.cyr"
 include "tests/realt.cyr"
 
 # ---- test constants (IEEE-754 hex) -----------------------------------------
@@ -473,9 +465,10 @@ var g_negcount = sequence_call_bout_new(PRANI_VOC_HOWL, 2, CALL_D, GAP_I, PRANI_
 CallBout_set_count(g_negcount, (0 - 5));
 assert_eq(sequence_call_bout_synthesize(g_negcount, g_wolf, SR), PRANI_ERR_INVALID_VOCALIZATION,
   "count -5 set after construction -> INVALID_VOCALIZATION (was empty + success)");
-# allocation bound: 1024 calls of 3600 s at 44100 Hz is 1.6e11 samples, and a
-# vec past 2^28 elements ABORTS the process ("vec: capacity overflow", exit 1),
-# so this has to be reported before the first push rather than attempted
+# allocation bound: 1024 calls of 3600 s at 44100 Hz is 1.6e11 samples, and a vec
+# holds at most 2^28. Growing past that ended the process ("vec: capacity overflow",
+# exit 1) until cyrius 6.7.21 made it an error, and either way the calls before it
+# would have been rendered for nothing, so it is reported before the first one
 var g_huge = sequence_call_bout_new(PRANI_VOC_HOWL, 1024, T_3600, T_3600, PRANI_INTENT_SOCIAL);
 assert_eq(prani_is_err(g_huge), 0, "1024 x 3600 s passes the per-parameter ranges");
 assert_eq(sequence_call_bout_synthesize(g_huge, g_wolf, T_SR_44100), PRANI_ERR_INVALID_VOCALIZATION,
@@ -527,9 +520,9 @@ assert_eq(sequence_call_phrase_synthesize(sequence_call_phrase_new(g_many, PRANI
 # Audit F10, and it is worse than "overflows i64 at ~1e14 s". MEASURED on this
 # tree: a timing_spread of 1e6 s at 44100 Hz asks for 4.41e10 offset samples, so
 # the mix ALONE demands 705.6 GB -- eight orders of magnitude below the audit's
-# overflow threshold. The reachable failure is exhaustion (a vec past 2^28
-# elements dies "vec: capacity overflow", exit 1, which a library cannot
-# report), so the guard bounds the ALLOCATION, not the arithmetic.
+# overflow threshold. The reachable failure is exhaustion (through cyrius 6.7.20 a
+# vec past 2^28 elements died "vec: capacity overflow", exit 1, which a library
+# cannot report), so the guard bounds the ALLOCATION, not the arithmetic.
 test_group("2.0.5 F10 -- synthesize_chorus bounds the allocation before it is made");
 # the demand itself, computed the way the function computes it (nothing is
 # allocated here -- this is the measurement the guard exists for)
@@ -638,4 +631,4 @@ assert_eq(CallElement_duration(vec_get(CallPhrase_elements(g_doc), 0)), PR_HALF,
 assert_eq(prani_is_err(sequence_call_phrase_from_json_str("nope")), 1, "control: garbage still fails to parse");
 
 var rc = assert_summary();
-syscall(60, rc);
+syscall(SYS_EXIT, rc);

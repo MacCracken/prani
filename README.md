@@ -60,10 +60,10 @@ prani's float: an f64 by default, or an f32 when the build defines `PRANI_F32`
 (`defines = ["PRANI_F32"]` in your `[build]`, or `-D PRANI_F32`). Every prani value
 follows the choice: samples, rates, durations, parameters. Write your own arithmetic
 over `pr_*` (`pr_mul`, `pr_from`, `pr_of64` for an f64 literal) and it builds in
-either. The f64 build is 2.2.1's arithmetic, bit for bit. The f32 build is held to
-it for accuracy: render levels within a relative 1e-6, single computations within
-an ulp or two. JSON documents carry f64 bit patterns in both, so one build reads the
-other's.
+either. The f64 build is the reference, and the f32 build is held to it for accuracy:
+render levels within a relative 1e-6, single computations within an ulp or two. JSON
+documents carry f64 bit patterns in both, so one build reads the other's. A document is
+UTF-8 text, so give a preset you mean to save a UTF-8 name.
 
 Every constructor returns a negative `PRANI_ERR_*` on failure, including
 `PRANI_ERR_ALLOC` for a refused allocation (2.2.0), and every renderer passes an
@@ -78,7 +78,8 @@ rot against the API.
 ## Consuming prani
 
 Downstream Cyrius projects include the distlib bundle and resolve prani's
-dependencies from their own `cyrius.cyml`. They need cyrius 6.7.2 or later:
+dependencies from their own `cyrius.cyml`. They need cyrius 6.7.23 or later (2.3.3
+needed 6.7.2), because hisab 3.6.0 declares functions that return `f32`:
 
 ```
 include "lib/hisab.cyr"
@@ -92,7 +93,7 @@ include "lib/prani.cyr"
 ```toml
 [deps.prani]
 git = "https://github.com/MacCracken/prani.git"
-tag = "2.2.1"
+tag = "2.4.0"
 modules = ["dist/prani.cyr"]
 ```
 

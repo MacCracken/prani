@@ -5,7 +5,7 @@ description = "prani — creature & animal vocal synthesis (species vocal tracts
 license = "GPL-3.0-only"
 repository = "https://github.com/MacCracken/prani"
 language = "cyrius"
-cyrius = "6.7.18"
+cyrius = "6.7.24"
 
 [build]
 entry = "src/main.cyr"
@@ -24,43 +24,30 @@ output = "build/prani"
 # accessor use — so sequence (defines CallBout) precedes species (bout_template
 # constructs it). sequence's synthesize methods forward-reference voice's
 # crvoice_* (defined later) — fine (whole-unit resolution). math.rs (thin f32
-# transcendental wrappers) folds into direct f64_* builtin + ganita calls; no
-# separate module, same as svara/naad.
+# transcendental wrappers) folds into real.cyr's pr_* primitives; no separate
+# module of its own.
 modules = [
     # L0 foundations (no internal deps)
     "src/real.cyr",      # the float format (ADR-0010): f64, or f32 under PRANI_F32
     "src/error.cyr",
-    "src/f64/error.cyr",   # its f64 build (generated, ADR-0010)
     "src/logging.cyr",   # sakshi-backed structured logging (tracing replacement)
     "src/rng.cyr",
-    "src/f64/rng.cyr",   # its f64 build (generated, ADR-0010)
     "src/dsp.cyr",
-    "src/f64/dsp.cyr",   # its f64 build (generated, ADR-0010)
     "src/spatial.cyr",
-    "src/f64/spatial.cyr",   # its f64 build (generated, ADR-0010)
     "src/vocalization.cyr",
     "src/fatigue.cyr",
-    "src/f64/fatigue.cyr",   # its f64 build (generated, ADR-0010)
     # L1
     "src/emotion.cyr",
-    "src/f64/emotion.cyr",   # its f64 build (generated, ADR-0010)
     "src/sequence.cyr",   # CallElement/CallBout/CallPhrase structs (used by species)
-    "src/f64/sequence.cyr",   # its f64 build (generated, ADR-0010)
     "src/species.cyr",
-    "src/f64/species.cyr",   # its f64 build (generated, ADR-0010)
     "src/bridge.cyr",
-    "src/f64/bridge.cyr",   # its f64 build (generated, ADR-0010)
     # L2 — svara vocal-tract bridge
     "src/tract.cyr",
-    "src/f64/tract.cyr",   # its f64 build (generated, ADR-0010)
     # L3 — voice orchestration
     "src/voice.cyr",
-    "src/f64/voice.cyr",   # its f64 build (generated, ADR-0010)
     # L4 — composites
     "src/preset.cyr",
-    "src/f64/preset.cyr",   # its f64 build (generated, ADR-0010)
     "src/stream.cyr",
-    "src/f64/stream.cyr",   # its f64 build (generated, ADR-0010)
     # L5 — FFI surface
     "src/ffi.cyr",
 ]
@@ -95,13 +82,14 @@ stdlib = [
     "sakshi",
 ]
 
-# The dep tags below are the matched set for cyrius 6.7.18, and they move
-# TOGETHER: each of svara 3.14.0, naad 2.3.5, hisab 3.5.0 and goonj 2.3.2 pins
-# cyrius 6.7.18 exactly, and svara, naad and goonj all pin hisab 3.5.0 (svara also
-# pins naad 2.3.5 and goonj 2.3.2). Each is also its project's newest tag. sakshi
+# The dep tags below are the matched set for cyrius 6.7.24, and they move
+# TOGETHER: each of svara 3.15.0, naad 2.3.6, hisab 3.6.0 and goonj 2.4.0 pins
+# cyrius 6.7.24 exactly, and svara, naad and goonj all pin hisab 3.6.0 (svara also
+# pins naad 2.3.6 and goonj 2.4.0). Each is also its project's newest tag. sakshi
 # is the stdlib leaf above, not a package: hisab 3.4.2 dropped its [deps.sakshi],
 # and a package of that name now draws "refusing to overwrite stdlib leaf
-# 'sakshi'". The floor under consumers stays cyrius 6.7.2: sakshi needs `const`.
+# 'sakshi'". The floor under consumers is cyrius 6.7.23: hisab 3.6.0 declares
+# functions that return `f32`, which 6.7.22 refuses to compile.
 
 # svara — human/formant vocal synthesis primitives. prani consumes svara's
 # GlottalSource / FormantFilter / VocalTract surface (tract.cyr, voice.cyr)
@@ -109,7 +97,7 @@ stdlib = [
 # goonj symbols, resolved from THIS manifest below, and sakshi, the stdlib leaf.
 [deps.svara]
 git = "https://github.com/MacCracken/svara.git"
-tag = "3.14.0"
+tag = "3.15.0"
 modules = ["dist/svara.cyr"]
 
 # naad — audio synthesis primitives (noise / biquad / LFO). Referenced by
@@ -117,19 +105,19 @@ modules = ["dist/svara.cyr"]
 # _process_sample + NAAD_FILTER_BANDPASS, the NoiseOnly path).
 [deps.naad]
 git = "https://github.com/MacCracken/naad.git"
-tag = "2.3.5"
+tag = "2.3.6"
 modules = ["dist/naad.cyr"]
 
 # hisab — math/geometry (HVec3/HComplex/FFT/ganita least-squares). Referenced
 # by svara + naad bundles. Pinned to the tag they consume.
 [deps.hisab]
 git = "https://github.com/MacCracken/hisab.git"
-tag = "3.5.0"
+tag = "3.6.0"
 modules = ["dist/hisab.cyr"]
 
 # goonj — acoustics engine. Referenced by naad's acoustics/* modules (present
 # in the monolithic bundle). Pulls sakshi + hisab transitively.
 [deps.goonj]
 git = "https://github.com/MacCracken/goonj.git"
-tag = "2.3.2"
+tag = "2.4.0"
 modules = ["dist/goonj.cyr"]

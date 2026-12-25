@@ -26,6 +26,7 @@ include "lib/vec.cyr"
 var _assert_pass = 0;
 var _assert_fail = 0;
 var _assert_total = 0;
+var _assert_skip = 0;     # rows that could not run on this host (assert_skip); never passes
 
 # Assert condition is true, print FAIL with name if not
 fn assert(cond, name): i64 {
@@ -146,6 +147,20 @@ fn assert_streq(a, b, name): i64 {
     return 0;
 }
 
+# Record a row that cannot run on this host or target, by `name` (the reason it cannot): printed
+# as `  not run: <name>` on stdout and tallied as SKIPPED, never as passed. A file whose every row
+# is a skip prints `0 passed, 0 failed, K skipped (K total)` and every .tcyr reader grades it SKIP
+# by name, never PASS: a placeholder `assert_eq(1, 1, ..)` read as one real assertion on a host
+# that ran none (6.7.16's D28 "not run" rows, made counted). CHANGELOG [6.7.21]
+fn assert_skip(name): i64 {
+    _assert_total = _assert_total + 1;
+    _assert_skip = _assert_skip + 1;
+    syscall(1, 1, "  not run: ", 11);
+    syscall(1, 1, name, strlen(name));
+    syscall(1, 1, "\n", 1);
+    return 0;
+}
+
 # Print test group header
 fn test_group(name): i64 {
     syscall(1, 1, "=== ", 4);
@@ -227,7 +242,36 @@ fn test_scratch(base): i64 {
     return buf;
 }
 
-# Print pass/fail summary and return number of failures
+# Copy the `n` bytes at `src` to buf + off; returns off + n. A helper of _assert_summary_text.
+fn _assert_put(buf, off, src, n): i64 {
+    memcpy(buf + off, src, n);
+    return off + n;
+}
+
+# The summary line assert_summary prints, written at `buf` (at least 128 bytes): returns its length.
+# `\nN passed, M failed (T total)\n` when nk is 0 — byte for byte what every release before 6.7.21
+# printed, so the readers of that shape are untouched — and `\nN passed, M failed, K skipped
+# (T total)\n` when nk > 0. N counts REAL passes only, so a reader that does not know K reads a
+# skip-only file as `0 passed` and fails it rather than passing it. CHANGELOG [6.7.21]
+fn _assert_summary_text(buf, np, nf, nk, nt): i64 {
+    var o = _assert_put(buf, 0, "\n", 1);
+    o = o + fmt_int_buf(np, buf + o);
+    o = _assert_put(buf, o, " passed, ", 9);
+    o = o + fmt_int_buf(nf, buf + o);
+    o = _assert_put(buf, o, " failed", 7);
+    if (nk != 0) {
+        o = _assert_put(buf, o, ", ", 2);
+        o = o + fmt_int_buf(nk, buf + o);
+        o = _assert_put(buf, o, " skipped", 8);
+    }
+    o = _assert_put(buf, o, " (", 2);
+    o = o + fmt_int_buf(nt, buf + o);
+    o = _assert_put(buf, o, " total)\n", 8);
+    return o;
+}
+
+# Print the pass / fail (/ skip) summary and return the number of failures. The line is written in
+# one call (`_assert_summary_text` holds its exact bytes).
 fn assert_summary(): i64 {
     # 6.6.18: under CYRIUS_POISON the summary sweeps every poisoned block first, so an
     # overwrite nothing else looked at still fails the run. Counted (not a pass) only when bad.
@@ -235,12 +279,8 @@ fn assert_summary(): i64 {
     var pz = poison_sweep();
     if (pz > 0) { assert_eq(pz, 0, "poison_sweep(): blocks with a changed redzone"); }
     #endif
-    syscall(1, 1, "\n", 1);
-    fmt_int(_assert_pass);
-    syscall(1, 1, " passed, ", 9);
-    fmt_int(_assert_fail);
-    syscall(1, 1, " failed (", 9);
-    fmt_int(_assert_total);
-    syscall(1, 1, " total)\n", 8);
+    var line[160];
+    var n = _assert_summary_text(&line, _assert_pass, _assert_fail, _assert_skip, _assert_total);
+    syscall(1, 1, &line, n);
     return _assert_fail;
 }

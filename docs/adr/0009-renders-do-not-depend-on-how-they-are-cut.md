@@ -117,9 +117,9 @@ cut.**
   has no consumers yet, which is why this is done now.
 - **Negative**: a fill's CPU cost is now uneven. A fill renders a whole 20 ms block when
   it runs past the last one, and nothing otherwise. A 512-sample fill at 44.1 kHz renders
-  one block or none: 560, 560, 0, 560, 0 B across a 2,205-sample drain. A host with
-  small buffers sees most callbacks cost almost nothing and one in several cost a
-  block. That is the price of output that does not depend on the callback size.
+  one block or none: 560, 560, 0, 560, 0 B across a 2,205-sample drain (0 B each since
+  2.4.0). A host with small buffers sees most callbacks cost almost nothing and one in
+  several cost a block. That is the price of output that does not depend on the callback size.
 - **Negative**: `stream_new` does more and can fail in more ways. It builds the tract
   and allocates the block, which 2.2.0 deferred to the first fill, and each refusal is
   reported (ADR-0008).

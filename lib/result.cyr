@@ -27,6 +27,13 @@
 # ⚠ `payload(r)` is GONE and has no 1-argument replacement — rdx never reaches a parameter.
 # Under the value form the payload is already a plain variable, so `payload(r)` becomes `r`.
 #
+# ⛔ THE PAYLOAD IS ONE WORD, so a struct VALUE is refused as one at every size (6.7.21, the user's
+# D6): `Ok(n)` / `Err(n)` with n a struct carried an 8-byte record's bytes, a larger one's first
+# field alone, and `var n: Nuc = v;` then read that word as an address. Carry a pointer to a record
+# that outlives the call (a handle, a `*T`, a `Str`) or its bytes packed into an integer
+# (`Ok(load64(&n))`). `ok_via(a, v)`'s untyped `v` still takes a struct's word (6.7.13's D5 (a)).
+# CHANGELOG [6.7.21]
+#
 # History: v5.8.28 carved Result out of lib/tagged.cyr with the typed `Result<T, E>` shape;
 # v6.5.55 shipped the `: stack` capability; v6.5.67 made it SAFE (lossy binds refused, nullary
 # variants allowed); v6.5.74 taught `?` to propagate the pair with its Err payload intact.

@@ -7,9 +7,7 @@
 
 include "src/real.cyr"
 include "src/error.cyr"
-include "src/f64/error.cyr"
 include "src/spatial.cyr"
-include "src/f64/spatial.cyr"
 include "tests/realt.cyr"
 
 alloc_init();
@@ -270,12 +268,13 @@ assert_eq(vec_len(dop_e), 0, "empty in -> empty out");
 test_group("range guards: the primitive behaviours they rest on");
 # Pinned here (not in hardening.tcyr) because these are the facts that make
 # spatial's guards necessary, and they are toolchain behaviour, not prani's.
-# f64_max is `if (f64_gt(a, b)) a else b` (lib/math.cyr:422) and every compare
-# against NaN is false -- so NaN LOSES in argument 1 and WINS in argument 2.
+# Since cyrius 6.7.21 f64_max ignores a NaN on either side, and pr_max does since
+# 2.4.0. Before that a NaN lost in argument 1 and won in argument 2.
 assert_eq(pr_eq(pr_max(SP_NAN, PR_ONE), PR_ONE), 1, "pr_max(NaN, b) == b (NaN loses as arg 1)");
-assert_eq(prani_is_finite(pr_max(PR_ONE, SP_NAN)), 0, "pr_max(a, NaN) == NaN (NaN wins as arg 2)");
-# That asymmetry is why a NaN `distance` and a NaN `reference_distance` had
-# two DIFFERENT symptoms before the guards: full-volume audio vs a NaN buffer.
+assert_eq(pr_eq(pr_max(PR_ONE, SP_NAN), PR_ONE), 1, "pr_max(a, NaN) == a (and as arg 2, 2.4.0)");
+# So an unguarded NaN `distance` renders full-volume audio, as if the listener stood at
+# the reference, and hides. A NaN `reference_distance` gives a NaN buffer either way:
+# the gain divides it.
 # The format's smallest subnormal: 5e-324 in f64, 1.4e-45 in f32. pr_of64(0x1) is 0 in
 # f32, where this would have tested 1/0 instead (audit C2, 2.3.2).
 var SP_SUBN = t_per(pr_of64(0x0000000000000001), 0x00000001);
@@ -456,4 +455,4 @@ var LB_TOL = t_per(0, 0x3EB0C6F7A0B5ED8D);   # f64: exact; f32: 1e-6, the interp
 assert_eq(f64_le(lb_err, LB_TOL), 1, "every sample is the f64 resampling's (2.3.1's f32 build: 9.2e-3)");
 
 var rc = assert_summary();
-syscall(60, rc);
+syscall(SYS_EXIT, rc);

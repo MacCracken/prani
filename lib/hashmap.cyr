@@ -39,7 +39,11 @@
 #   stay exactly what consumers already read (map_entries/map_cap walks never reach it).
 #
 # The cstr/Str helpers (map_keys / map_values / map_iter / map_print)
-# assume the 24-byte slot layout and do NOT work on u64 maps. The
+# assume the 24-byte slot layout and do NOT work on u64 maps
+# (map_get_key and map_iter_ctx, 6.7.21, answer 0 / walk nothing on
+# one). The slot layout above documents this file; it is not part of
+# map_entries' contract (an entry may come to carry its hash): read a
+# stored key through map_get_key and walk with map_iter_ctx. The
 # u64 surface stays minimal (new/set/get/has/delete/size/clear)
 # per the v5.5.20 scope — all consumers today are cache hot-paths
 # that don't need iteration.
@@ -77,21 +81,7 @@ enum KeyType {
     KeyTypeU64;
 }
 
-# FNV-1a hash for null-terminated string (cstr keys).
-fn hash_str(s): i64 {
-    if (s == 0) { return 0; }
-    # v6.5.39: seeded basis + finalizer — see lib/hashseed.cyr for why both are needed.
-    var h = 0xCBF29CE484222325 ^ _hm_seed_get();
-    var hi = 0;
-    while (load8(s + hi) != 0) {
-        h = h ^ load8(s + hi);
-        h = h * 0x100000001B3;
-        hi = hi + 1;
-    }
-    return _hm_mix(h);
-}
-
-# FNV-1a hash for Str struct (fat pointer keys).
+# FNV-1a hash for Str struct (fat pointer keys); `hash_str`, a cstr key's, is in lib/hashseed.cyr.
 # Walks str_data for str_len bytes — content-derived, not address-derived.
 # Added v5.4.14 as part of the majra-surfaced Str-key map fix.
 fn hash_str_v(s): i64 {
@@ -122,14 +112,16 @@ fn _map_key_eq(m, a, b): i64 {
 
 # v5.8.35 — Allocator-as-first-arg variant of map_new. Allocates
 # the 32-byte map header + initial 16-slot entries array via `a`.
-# Returns 0 on OOM. Pair with map_set_a / _map_grow_a (called
-# transitively) to keep the same allocator threaded through grows.
+# Returns 0 on OOM; a refused entries array gives the header back to
+# `a` (the caller gets no pointer to free it by; CHANGELOG [6.7.21]).
+# Pair with map_set_a / _map_grow_a (called transitively) to keep the
+# same allocator threaded through grows.
 fn map_new_a(a): i64 {
     var m = alloc_via(a, 32);
     if (m == 0) { return 0; }
     var cap = 16;
     var entries = alloc_via(a, cap * 24 + 8);   # + the tombstone-count word
-    if (entries == 0) { return 0; }
+    if (entries == 0) { free_via(a, m); return 0; }
     memset(entries, 0, cap * 24 + 8);
     store64(m, entries);
     store64(m + 8, cap);
@@ -154,13 +146,14 @@ fn map_new(): i64 {
 # Str-typed keys silently loses ~3% of entries due to the hash_str
 # byte-walk mishandling struct layouts.
 # v5.8.35 — Allocator-as-first-arg variant of map_new_str.
-# Same shape as map_new_a but with KeyTypeStr discriminant.
+# Same shape as map_new_a but with KeyTypeStr discriminant: 0 on OOM,
+# a refused entries array giving the header back to `a`.
 fn map_new_str_a(a): i64 {
     var m = alloc_via(a, 32);
     if (m == 0) { return 0; }
     var cap = 16;
     var entries = alloc_via(a, cap * 24 + 8);   # + the tombstone-count word
-    if (entries == 0) { return 0; }
+    if (entries == 0) { free_via(a, m); return 0; }
     memset(entries, 0, cap * 24 + 8);
     store64(m, entries);
     store64(m + 8, cap);
@@ -178,7 +171,8 @@ fn map_new_str(): i64 {
     return map_new_str_a(default_alloc());
 }
 
-# Return pointer to the entries array
+# Return pointer to the entries array (its slot layout is not a contract: walk the map with
+# map_iter_ctx, read a stored key with map_get_key — 6.7.21)
 fn map_entries(m): i64 { return load64(m); }
 # Return the current capacity
 fn map_cap(m): i64 { return load64(m + 8); }
@@ -331,7 +325,9 @@ fn _map_lookup(m, key): i64 {
     return ep;
 }
 
-# Maximum map capacity (2^26 = ~67M entries, 1.5GB data)
+# Maximum map capacity (2^26 = ~67M entries, 1.5GB data). A map never grows past it: an insert that
+# needs a bigger table is refused (the _a setters and map_u64_set: -1, the map unchanged; map_set
+# and map_u64_set exit 1, "map: capacity overflow" / "map_u64: capacity overflow").
 var MAP_CAP_MAX = 0x4000000;
 
 # v5.8.35 — Allocator-as-first-arg internal grow. Returns 0 on
@@ -357,17 +353,35 @@ fn _map_grow_a(a, m): i64 {
     return _map_rehash_a(a, m, load64(m + 8) * 2);
 }
 
+# 1 when the insert a setter just refused needed a table past MAP_CAP_MAX, else 0 (a refused
+# allocation). A refusal leaves the map unchanged, so the capacity the insert asked for is asked
+# again. The plain setters' exit names which (6.7.21's a6). CHANGELOG [6.7.21]
+fn _map_cap_refused(m): i64 {
+    if (_map_rebuild_cap(m, _map_tomb_count(m)) > MAP_CAP_MAX) { return 1; }
+    return 0;
+}
+
+# Give a rehash's outgrown table back to the Allocator `a` it was grown through, once every live
+# entry is in the new one: a rehash kept it (about the final table's size again in dead tables, a
+# doubling map's 9 tables for 5,000 inserts), and through an Allocator that frees, nothing could
+# reach it. A no-op on the bump heap and arenas (free_via does nothing there). Skipped when `a`
+# handed back the table the map already held. Returns 0. CHANGELOG [6.7.21]
+fn _map_rehash_free_old(a, old_entries, new_entries): i64 {
+    if (old_entries != new_entries) { free_via(a, old_entries); }
+    return 0;
+}
+
 # Rebuild the table into a fresh `new_cap`-slot array from its live entries only, which drops
 # every tombstone (the fresh array's count word is zero). Allocates before touching the map, so a
-# refused allocation returns -1 with the map unchanged. Used to double, and at the same capacity
-# only when _map_rebuild_in_place finds no EMPTY slot. 6.6.20: split out of _map_grow_a.
+# refused allocation returns -1 with the map unchanged; so does a new_cap past MAP_CAP_MAX
+# (6.7.21's a6: it ended the process). Used to double, and at the same capacity only when
+# _map_rebuild_in_place finds no EMPTY slot. 6.6.20: split out of _map_grow_a.
+# The outgrown table goes back to `a` once its entries are moved (_map_rehash_free_old), so a map
+# grown through an Allocator must take every table from that Allocator. CHANGELOG [6.7.21]
 fn _map_rehash_a(a, m, new_cap): i64 {
     var old_entries = load64(m);
     var old_cap = load64(m + 8);
-    if (new_cap > MAP_CAP_MAX) {
-        syscall(1, 2, "map: capacity overflow\n", 23);
-        _hm_die();
-    }
+    if (new_cap > MAP_CAP_MAX) { return 0 - 1; }
     var new_entries = alloc_via(a, new_cap * 24 + 8);
     if (new_entries == 0) { return 0 - 1; }
     memset(new_entries, 0, new_cap * 24 + 8);
@@ -383,25 +397,29 @@ fn _map_rehash_a(a, m, new_cap): i64 {
         }
         gi = gi + 1;
     }
-    return 0;
+    return _map_rehash_free_old(a, old_entries, new_entries);
 }
 
 # Grow the map (double capacity, rehash). v5.8.35 wrapper —
-# aborts on OOM (matching pre-v5.8.35 behavior).
+# aborts on OOM or past MAP_CAP_MAX (matching pre-v5.8.35 behavior).
 fn _map_grow(m): i64 {
     var rc = _map_grow_a(default_alloc(), m);
     if (rc < 0) {
-        syscall(1, 2, "map: alloc failed\n", 18);
+        if (load64(m + 8) * 2 > MAP_CAP_MAX) { syscall(1, 2, "map: capacity overflow\n", 23); }
+        else { syscall(1, 2, "map: alloc failed\n", 18); }
         _hm_die();
     }
     return 0;
 }
 
 # v5.8.35 — Allocator-as-first-arg variant of map_set. Routes any
-# grow through `a`. Returns 0 on success, -1 when a doubling's allocation
-# is refused (caller must check; back-compat map_set aborts instead). A
-# same-capacity rebuild allocates nothing, so it cannot fail (unless
-# hand-written tombstones left no EMPTY slot — _map_rebuild_in_place).
+# grow through `a`. Returns 0 on success, -1 with the map unchanged when
+# a doubling's allocation is refused or the doubling would pass
+# MAP_CAP_MAX (6.7.21's a6; it ended the process) — caller must check;
+# back-compat map_set aborts instead. A same-capacity rebuild allocates
+# nothing, so it cannot fail (unless hand-written tombstones left no
+# EMPTY slot — _map_rebuild_in_place). A rehash frees the table it left
+# through `a`: grow a map through the Allocator that made it (6.7.21).
 fn map_set_a(a, m, key, value): i64 {
     var ep = _map_find(m, key);
     if (ep != 0) {
@@ -431,12 +449,14 @@ fn map_set_a(a, m, key, value): i64 {
 }
 
 # Set key=value. Overwrites if key exists. v5.8.35 wrapper —
-# aborts on grow OOM (matching pre-v5.8.35 behavior). New code
+# aborts on a refused grow: "map: capacity overflow" past MAP_CAP_MAX,
+# else "map: alloc failed" (matching pre-v5.8.35 behavior). New code
 # should prefer map_set_a for graceful OOM handling.
 fn map_set(m, key, value): i64 {
     var rc = map_set_a(default_alloc(), m, key, value);
     if (rc < 0) {
-        syscall(1, 2, "map: alloc failed\n", 18);
+        if (_map_cap_refused(m) == 1) { syscall(1, 2, "map: capacity overflow\n", 23); }
+        else { syscall(1, 2, "map: alloc failed\n", 18); }
         _hm_die();
     }
     return 0;
@@ -463,6 +483,18 @@ fn map_size(m): i64 { return load64(m + 16); }
 fn map_has(m, key): i64 {
     if (_map_lookup(m, key) != 0) { return 1; }
     return 0;
+}
+
+# The key the map holds for `key` — the pointer the latest map_set of an equal key stored, which
+# need not be `key` itself — or 0 when `key` is absent (Rust's HashMap::get_key_value). A caller
+# that keys its entries with records of its own looks up with any equal key and stores again
+# under the record it gets back. cstr and Str maps; a u64 map answers 0 (its key is the value
+# looked up). CHANGELOG [6.7.21]
+fn map_get_key(m, key): i64 {
+    if (load64(m + 24) == KeyTypeU64) { return 0; }
+    var ep = _map_lookup(m, key);
+    if (ep == 0) { return 0; }
+    return load64(ep);
 }
 
 # Delete key. Returns 1 if found, 0 if not.
@@ -519,6 +551,22 @@ fn map_iter(m, fp): i64 {
     while (ii < cap) {
         var ep = entries + ii * 24;
         if (load64(ep + 16) == 1) { fncall2(fp, load64(ep), load64(ep + 8)); }
+        ii = ii + 1;
+    }
+    return 0;
+}
+
+# Iterate entries with a context: calls fn(ctx, key, value) once for each live entry (a deleted
+# one is skipped), so the walk needs no global and no read of the entry layout. cstr and Str
+# maps; a u64 map is walked over nothing. Returns 0. CHANGELOG [6.7.21]
+fn map_iter_ctx(m, fp, ctx): i64 {
+    if (load64(m + 24) == KeyTypeU64) { return 0; }
+    var entries = load64(m);
+    var cap = load64(m + 8);
+    var ii = 0;
+    while (ii < cap) {
+        var ep = entries + ii * 24;
+        if (load64(ep + 16) == 1) { fncall3(fp, ctx, load64(ep), load64(ep + 8)); }
         ii = ii + 1;
     }
     return 0;
@@ -600,13 +648,14 @@ fn _map_u64_key_reserved(key): i64 {
 
 # v5.8.43 — Allocator-as-first-arg variant of map_u64_new.
 # Allocates the 32-byte map header + initial 16-slot entries
-# array (16 bytes per slot) via `a`. Returns 0 on OOM.
+# array (16 bytes per slot) via `a`. Returns 0 on OOM; a refused
+# entries array gives the header back to `a` (CHANGELOG [6.7.21]).
 fn map_u64_new_a(a): i64 {
     var m = alloc_via(a, 32);
     if (m == 0) { return 0; }
     var cap = 16;
     var entries = alloc_via(a, cap * 16 + 8);   # + the tombstone-count word
-    if (entries == 0) { return 0; }
+    if (entries == 0) { free_via(a, m); return 0; }
     memset(entries, 0, cap * 16 + 8);
     store64(m, entries);
     store64(m + 8, cap);
@@ -703,16 +752,14 @@ fn _map_u64_rebuild_in_place(m): i64 {
 }
 
 # Rebuild into a fresh `new_cap`-slot array from the live entries only (drops every tombstone).
-# Allocates first: a refused allocation returns -1 with the map unchanged. Used to double, and at
-# the same capacity only when _map_u64_rebuild_in_place finds no EMPTY slot. 6.6.20 — see the
-# tombstone note above _map_tombp.
+# Allocates first: a refused allocation returns -1 with the map unchanged, as does a new_cap past
+# MAP_CAP_MAX (6.7.21's a6: it ended the process). Used to double, and at the same capacity only
+# when _map_u64_rebuild_in_place finds no EMPTY slot. 6.6.20 — see the tombstone note above
+# _map_tombp. The outgrown table goes back to `a`, as _map_rehash_a's does. CHANGELOG [6.7.21]
 fn _map_u64_rehash_a(a, m, new_cap): i64 {
     var old_entries = load64(m);
     var old_cap = load64(m + 8);
-    if (new_cap > MAP_CAP_MAX) {
-        syscall(1, 2, "map_u64: capacity overflow\n", 27);
-        _hm_die();
-    }
+    if (new_cap > MAP_CAP_MAX) { return 0 - 1; }
     var new_entries = alloc_via(a, new_cap * 16 + 8);
     if (new_entries == 0) { return 0 - 1; }
     memset(new_entries, 0, new_cap * 16 + 8);
@@ -731,25 +778,29 @@ fn _map_u64_rehash_a(a, m, new_cap): i64 {
         }
         gi = gi + 1;
     }
-    return 0;
+    return _map_rehash_free_old(a, old_entries, new_entries);
 }
 
 # Grow backing store (double capacity, rehash). v5.8.43 wrapper —
-# aborts on OOM (matching pre-v5.8.43 behavior).
+# aborts on OOM or past MAP_CAP_MAX (matching pre-v5.8.43 behavior).
 fn _map_u64_grow(m): i64 {
     var rc = _map_u64_grow_a(default_alloc(), m);
     if (rc < 0) {
-        syscall(1, 2, "map_u64: alloc failed\n", 22);
+        if (load64(m + 8) * 2 > MAP_CAP_MAX) { syscall(1, 2, "map_u64: capacity overflow\n", 27); }
+        else { syscall(1, 2, "map_u64: alloc failed\n", 22); }
         _hm_die();
     }
     return 0;
 }
 
 # v5.8.43 — Allocator-as-first-arg variant of map_u64_set. Routes
-# any grow through `a`. Returns 0 on success, -1 when a doubling's
-# allocation is refused (caller must check). A same-capacity rebuild
-# allocates nothing, so it cannot fail (unless hand-written tombstones
-# left no EMPTY slot — _map_rebuild_in_place).
+# any grow through `a`. Returns 0 on success, -1 with the map unchanged
+# when a doubling's allocation is refused or the doubling would pass
+# MAP_CAP_MAX (6.7.21's a6; it ended the process) — caller must check.
+# -2 for a reserved key. A same-capacity rebuild allocates nothing, so it
+# cannot fail (unless hand-written tombstones left no EMPTY slot —
+# _map_rebuild_in_place). A rehash frees the table it left through `a`:
+# grow a map through the Allocator that made it (6.7.21).
 fn map_u64_set_a(a, m, key, value): i64 {
     # ⛔ REFUSE rather than pretend. Measured before the fix: 2000 writes of key 0 to a one-entry
     # map reported a size of 574 and kept growing — each write stored a key the encoding reads
@@ -785,12 +836,20 @@ fn map_u64_set_a(a, m, key, value): i64 {
     return 0;
 }
 
-# Set key=value. Overwrites if key exists. Returns 0 on success,
-# -1 if the probe chain was full (shouldn't happen — grow fires
-# at 70% load before the chain saturates). v5.8.43 wrapper —
-# aborts on grow OOM.
+# Set key=value. Overwrites if key exists. v5.8.43 wrapper over
+# map_u64_set_a with default_alloc(): 0, -1 when a doubling's
+# allocation is refused (the map unchanged), -2 for a reserved key.
+# Exits 1 ("map_u64: capacity overflow") when the doubling would pass
+# MAP_CAP_MAX, as it always has (6.7.21's a6 keeps the plain form's
+# exit; map_u64_set_a returns -1 there).
 fn map_u64_set(m, key, value): i64 {
     var rc = map_u64_set_a(default_alloc(), m, key, value);
+    if (rc == 0 - 1) {
+        if (_map_cap_refused(m) == 1) {
+            syscall(1, 2, "map_u64: capacity overflow\n", 27);
+            _hm_die();
+        }
+    }
     if (rc < 0) { return rc; }
     return 0;
 }

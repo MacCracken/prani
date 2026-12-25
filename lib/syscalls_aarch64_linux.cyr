@@ -81,8 +81,8 @@ enum SysNr {
     # unlinkat re-caught as nanosleep. tests/gates/platform/esysxlat_row_order.sh pins it.
     # CHANGELOG [6.6.5]
     SYS_UNLINKAT = 263;     # x86 unlinkat → ESYSXLAT 263→35. → sys_rmdir (AT_REMOVEDIR) and sys_unlink
-    SYS_SYMLINKAT = 36;     # → sys_symlink (AT_FDCWD)
-    SYS_READLINKAT = 78;    # → sys_readlink (AT_FDCWD)
+    SYS_SYMLINKAT = 36;     # → sys_symlinkat, sys_symlink (AT_FDCWD)
+    SYS_READLINKAT = 78;    # → sys_readlinkat, sys_readlink (AT_FDCWD)
     SYS_FCHMODAT = 53;      # → sys_chmod (AT_FDCWD)
     # faccessat uses the X86 number 269 (not aarch64-native 48), renumbered
     # 269→48 by ESYSXLAT — the aarch64-native 48 COLLIDES with ESYSXLAT's
@@ -102,6 +102,7 @@ enum SysNr {
     # 280→88 by ESYSXLAT — the aarch64-native 88 COLLIDES with ESYSXLAT's
     # x86 symlink(88→36) entry. Same class as newfstatat above.
     SYS_UTIMENSAT = 280;    # x86 utimensat → ESYSXLAT 280→88 (collision-free)
+    SYS_FCHMODAT2 = 452;    # Linux 6.6; one number on every arch → sys_fchmodat2 (6.7.22)
     # ── v6.5.7: THE PRIVATE ALIAS BAND (1000 + native aarch64 number).
     # Every collision above was resolved the documented way — pick the OTHER
     # architecture's number and add a pure-renumber ESYSXLAT entry. fchownat is the
@@ -145,6 +146,10 @@ enum SysNr {
     # constant read correctly, compiled on every target, and was wrong only after the
     # backend rewrote it. CHANGELOG [6.5.7]
     SYS_CHDIR = 1049;       # private alias → ESYSXLAT 1049→49 (a64) / →12 (Darwin)
+    # ⚠ fchdir takes the band for chdir's reason: native 50 is the source of the x86-compat
+    # listen row (50→201), so `syscall(50, fd)` ran listen(fd) (-ENOTSOCK), and the x86 number
+    # 81 is native sync — the product of the sync row 162→81 — so it ran sync(). CHANGELOG [6.7.20]
+    SYS_FCHDIR = 1050;      # private alias → ESYSXLAT 1050→50 (a64) / →13 (Darwin)
     # v6.5.16: sysctl + gettimeofday — the two Darwin-ONLY occupants of the band.
     # Both back lib/sys.cyr's macOS sys_uname/sys_sysinfo (Darwin has neither
     # uname(2) nor sysinfo(2); the data comes from sysctl, and uptime needs a
@@ -218,6 +223,10 @@ enum SysNr {
     # 232 inside lib/syscalls.cyr's aarch64 region is warned as a native number (D61).
     SYS_EPOLL_WAIT = 232;   # x86 epoll_wait → ESYSXLAT 232→22 (epoll_pwait, NULL sigmask)
 
+    # 6.7.22 — the x86 clock_gettime NUMBER, not the native 113: arm64-macOS resolves this peer, and
+    # only the literal 228 is rerouted there (parse/expr/callee.cyr → _clock_gettime_nsec_np).
+    SYS_CLOCK_GETTIME = 228;    # x86 clock_gettime → ESYSXLAT 228→113
+
     # Timers + waitid
     SYS_TIMERFD_CREATE = 85;
     SYS_TIMERFD_SETTIME = 86;
@@ -236,6 +245,13 @@ enum SysNr {
     SYS_PRCTL = 167;
     SYS_SECCOMP = 277;
     SYS_EXECVEAT = 281;
+    # 6.7.20 — Linux 5.2's fd-based mount API (past 424 the table is shared by every arch, so
+    # one number each and no ESYSXLAT row). Wrappers: lib/syscalls_linux_common.cyr.
+    SYS_OPEN_TREE = 428;
+    SYS_MOVE_MOUNT = 429;
+    SYS_FSOPEN = 430;
+    SYS_FSCONFIG = 431;
+    SYS_FSMOUNT = 432;
     SYS_PIDFD_OPEN = 434;         # pidfd_open(pid, flags) → fd readable on child exit (Linux 5.3+)
     SYS_LANDLOCK_CREATE_RULESET = 444;
     SYS_LANDLOCK_ADD_RULE = 445;

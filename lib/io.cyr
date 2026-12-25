@@ -16,6 +16,9 @@ include "lib/result.cyr"
 # CHANGELOG [6.6.6]
 include "lib/fmt.cyr"
 include "lib/string.cyr"
+# `_env_load` keeps the environment block in a private anonymous mapping (mmap_anon /
+# cyr_munmap), off the heap alloc_reset() rewinds. CHANGELOG [6.7.19]
+include "lib/mmap.cyr"
 # agnos has no /proc/self/environ, so `getenv` below delegates to args_agnos.cyr's
 # `_agnos_getenv` (it reads the r15-parked init stack). That was a bare forward reference —
 # fine when a program happened to include lib/args.cyr, `warning: undefined function
@@ -93,8 +96,12 @@ var STDERR = 2;
 # miscompile (no ud2) that breaks every file op. The agnos branch computes
 # namelen = strlen(path) and maps O_* → AO_*. All io.cyr open sites funnel
 # through here so the bridge applies once. See CHANGELOG [6.0.55].
+# ⛔ 6.7.22: the create mode reaches the agnos kernel (sys_open_mode, 1.57.18+). It was dropped, so
+# an O_CREAT at 0600 — a key, a token store — made a 0644 file. Its bits above 07777 are cut first,
+# as Linux's open(2) does. CHANGELOG [6.7.22]
 fn file_open(path: cstring, flags, mode): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
+    if (path == 0) { return 0 - 14; }   # -EFAULT, as every other target answers (6.7.20: strlen(0) read address 0)
     var namelen = strlen(path);
     var ao = 0;
     ao = ao | (flags & 3);   # O_/AO_ access mode 1:1 (0/1/2); v6.4.27: was folding O_RDWR→AO_WRONLY
@@ -104,6 +111,7 @@ fn file_open(path: cstring, flags, mode): i64 {
     if ((flags & 65536) != 0) { ao = ao | 0x800; } # O_DIRECTORY -> AO_DIRECTORY (v6.6.4)
     if ((flags & 131072) != 0) { ao = ao | 0x1000; } # O_NOFOLLOW -> AO_NOFOLLOW (v6.6.4; 1.56.53)
     if ((flags & 128) != 0) { ao = ao | 0x2000; }  # O_EXCL -> AO_EXCL (v6.6.4; 1.56.56; dropped since 6.2.23)
+    if ((flags & 64) != 0) { return sys_open_mode(path, namelen, ao, mode & 0xFFF); }   # O_CREAT
     return sys_open(path, namelen, ao);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
@@ -121,8 +129,8 @@ fn file_open(path: cstring, flags, mode): i64 {
 # must wrap the platform-specific BLOCK — an early `return` does NOT stop the
 # compiler type-checking code that follows it; see the v6.2.25 audit_walk note.)
 
-# Open a regular file (namelen-bridged via file_open). 0644 default create mode
-# (ignored on agnos). Directory opens (AO_DIRECTORY) stay in fs.cyr's dir_list.
+# Open a regular file (namelen-bridged via file_open). 0644 default create mode.
+# Directory opens (AO_DIRECTORY) stay in fs.cyr's dir_list.
 fn xopen(path, flags): i64 {
     return file_open(path, flags, 0x1A4);
 }
@@ -130,12 +138,19 @@ fn xopen(path, flags): i64 {
 # Unlink a path. agnos is length-carrying: (path, pathlen).
 fn xunlink(path): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
+    if (path == 0) { return 0 - 14; }   # -EFAULT, as every other target answers (6.7.20: strlen(0) read address 0)
     var an = strlen(path);
     return sys_unlink(path, an);
     #endif
     #ifdef CYRIUS_TARGET_WIN
     # v6.4.58: kernel32!DeleteFileW reroute (EDELETEF_PE); a directory is -21, as Linux, where
     # DeleteFileW's refusal read -13 (6.7.16's D95). CHANGELOG [6.7.16]
+    # A NULL path is -14 (-EFAULT), as sys_unlink answers it: the route read it as a path it could
+    # not widen, -1. CHANGELOG [6.7.20]
+    # A file another cyrius descriptor holds open unlinks, as on Linux: every open shares delete
+    # (6.7.21's a12; it was -13). CHANGELOG [6.7.21]
+    if (path == 0) { return 0 - 14; }
+    if (load8(path) == 0) { return 0 - 2; }   # -ENOENT, as sys_unlink (6.7.20; the route answered -1)
     return _win_unlink_eacces(path, syscall(0xF035, path));
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
@@ -161,10 +176,13 @@ fn xunlink(path): i64 {
 # while nothing depends on the call succeeding. CHANGELOG [6.6.6].
 fn xrmdir(path): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
+    if (path == 0) { return 0 - 14; }   # -EFAULT, as every other target answers (6.7.20: strlen(0) read address 0)
     var rn = strlen(path);
     return sys_rmdir(path, rn);
     #endif
     #ifdef CYRIUS_TARGET_WIN
+    if (path == 0) { return 0 - 14; }   # -EFAULT, as sys_rmdir (6.7.20; the route answered -1)
+    if (load8(path) == 0) { return 0 - 2; }   # -ENOENT, as sys_rmdir (6.7.20; the route answered -1)
     return syscall(0xF03B, path);   # v6.6.6: kernel32!RemoveDirectoryW (EREMOVEDIRW_PE)
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
@@ -187,6 +205,7 @@ fn xrmdir(path): i64 {
 # Windows since 6.7.16 (it answered -1 for every failure there). CHANGELOG [6.5.7] [6.7.16]
 fn xmkdir(path, mode): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
+    if (path == 0) { return 0 - 14; }   # -EFAULT, as every other target answers (6.7.20: strlen(0) read address 0)
     var mn = strlen(path);
     return sys_mkdir(path, mn);
     #endif
@@ -275,7 +294,9 @@ fn _xdir_exists(path): i64 {
 # CHANGELOG [6.5.7], [6.6.9], [6.7.16]
 fn xsymlink(target, linkpath): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
+    if (target == 0) { return 0 - 14; }   # -EFAULT, as every other target answers (6.7.20: strlen(0) read address 0)
     var tn = strlen(target);
+    if (linkpath == 0) { return 0 - 14; }
     var ln = strlen(linkpath);
     return sys_symlink(target, tn, linkpath, ln);
     #endif
@@ -292,6 +313,7 @@ fn xsymlink(target, linkpath): i64 {
 # CHANGELOG [6.5.7]
 fn xreadlink(path, buf, bufsize): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
+    if (path == 0) { return 0 - 14; }   # -EFAULT, as every other target answers (6.7.20: strlen(0) read address 0)
     var rn = strlen(path);
     return sys_readlink(path, rn, buf, bufsize);
     #endif
@@ -311,7 +333,9 @@ fn xreadlink(path, buf, bufsize): i64 {
 # reroute wired and degrades to -1. CHANGELOG [6.5.7]
 fn xlink(oldpath, newpath): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
+    if (oldpath == 0) { return 0 - 14; }   # -EFAULT, as every other target answers (6.7.20: strlen(0) read address 0)
     var on = strlen(oldpath);
+    if (newpath == 0) { return 0 - 14; }
     var nn = strlen(newpath);
     return sys_link(oldpath, on, newpath, nn);
     #endif
@@ -332,15 +356,19 @@ fn xlink(oldpath, newpath): i64 {
 # and macho 82→BSD 128); AGNOS is length-carrying 4-arg sys_rename(old,ol,new,nl);
 # Windows has no POSIX rename — its sys_rename (lib/syscalls_windows.cyr `_win_rename`) makes a
 # MoveFileExW(old,new, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) reroute (syscall
-# 0xF034; backend/x86/emit.cyr EMOVEFILEEX_PE; write-through since 6.6.7, so the rename is
-# on disk when it returns). Returns 0 on success / negative errno on every target (Windows
+# 0xF034; backend/x86/emit.cyr EMOVEFILEEX_PE; write-through since 6.6.7, so a MoveFileExW
+# rename is on disk when it returns). Returns 0 on success / negative errno on every target (Windows
 # through its Win32 error table since 6.7.16's D94 — a missing source -2; it was -1 for every
 # failure; a directory onto a file -20 and a file onto a directory -21 since 6.7.17's D35 / D36 —
-# the directory replaced the file, and the file answered -13). See issue
-# 2026-07-12-thoth-portable-atomic-file-write.md.
+# the directory replaced the file, and the file answered -13). A file onto a file another descriptor
+# holds open is replaced on Windows too, as on Linux (6.7.21's a12; it was -13), by a by-handle
+# retry that is atomic but not write-through (SetFileInformationByHandle has no such flag). See issue
+# 2026-07-12-thoth-portable-atomic-file-write.md. CHANGELOG [6.7.21]
 fn file_rename(oldpath, newpath): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
+    if (oldpath == 0) { return 0 - 14; }   # -EFAULT, as every other target answers (6.7.20: strlen(0) read address 0)
     var ol = strlen(oldpath);
+    if (newpath == 0) { return 0 - 14; }
     var nl = strlen(newpath);
     return sys_rename(oldpath, ol, newpath, nl);
     #endif
@@ -356,17 +384,17 @@ fn file_rename(oldpath, newpath): i64 {
 
 # Flush a file descriptor's data + metadata to stable storage. Portable:
 # Linux x86/aarch64 + macOS use sys_fsync (x86 #74; the backend renumbers to
-# aarch64 82 / Darwin BSD 95). AGNOS has no per-fd fsync in its AO_* syscall set,
-# so a whole-system sys_sync() is the best available approximation (documented
-# residual — coarser than fsync but honestly durable). Windows flushes through
+# aarch64 82 / Darwin BSD 95). AGNOS syncs the one file too since its kernel 1.57.18 (fsync#115,
+# -1 for an fd that is no file); an older kernel has only the whole-system sync, which sys_fsync
+# issues there. Windows flushes through
 # kernel32!FlushFileBuffers: the backend reroutes the literal Linux fsync number (74)
 # there, and a failure is its negative errno through the Win32 table (6.7.16's D94; -1 before):
 # a bad handle -9, one opened without write access -13 (Linux fsyncs an O_RDONLY fd, Windows
 # refuses it). Until 6.6.7 this arm returned 0 without flushing anything — even for a handle
-# that did not exist. Returns 0 / negative errno. CHANGELOG [6.6.7] [6.7.16]
+# that did not exist. Returns 0 / negative errno. CHANGELOG [6.6.7] [6.7.16] [6.7.22]
 fn xfsync(fd): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    return sys_sync();          # no per-fd fsync on agnos — whole-fs sync (residual)
+    return sys_fsync(fd);
     #endif
     #ifdef CYRIUS_TARGET_WIN
     return syscall(74, fd);     # → FlushFileBuffers (literal: the reroute is literal-only)
@@ -378,9 +406,53 @@ fn xfsync(fd): i64 {
     #endif
 }
 
+# Flush `fd`, a file about to take another's place, and say what came of it: 0 flushed; 1 REFUSED
+# (_io_flush_refused: the filesystem or the fd has no flush, so there was nothing to flush); a
+# negative errno, the flush FAILED and the bytes may not be on the disk. A writer that renames
+# asks this one, never a bare xfsync: an answer below 0 keeps the old file. A flush a signal
+# interrupted (-EINTR: FUSE and network filesystems) is asked again, at most 64 times in all.
+# ⛔ Until 6.7.22 file_write_atomic and cbt's _aw_commit dropped xfsync's answer: a flush that
+# failed EIO was renamed over the good file and answered 0. CHANGELOG [6.7.22]
+fn _io_flush(fd): i64 {
+    var r = 0 - 4;
+    for (var tries = 0; tries < 64 && r == 0 - 4; tries += 1) { r = xfsync(fd); }
+    if (r >= 0) { return 0; }
+    if (_io_flush_refused(r) == 1) { return 1; }
+    return r;
+}
+
+# 1 iff `r`, the negative answer xfsync has JUST given, refuses the flush: -EINVAL, -ENOTSUP /
+# -EOPNOTSUPP or -ENOSYS, by each target's own numbers. Everything else is 0, a failure: -EIO,
+# -ENOSPC, -EDQUOT, -EROFS, -EBADF, and agnos' -1.
+# Windows: xfsync answers through the Win32 table (6.7.16's D94), which has no row for the codes a
+# filesystem without a flush gives, so its -1 is read again as the code itself. Refused:
+# ERROR_INVALID_FUNCTION (1: the driver has no flush, as a device such as NUL), ERROR_NOT_SUPPORTED
+# (50) and, through the table's -22, ERROR_INVALID_PARAMETER (87). The other codes FlushFileBuffers
+# can give a file just written are failures: 5, 6, 19 (write protected), 21 (not ready / dismounted),
+# 23 (CRC), 31, 53 / 59 / 64 (the network went), 112 (disk full), 121 (timeout), 433 / 1167 (the
+# device went), 596 (lost write-behind data), 995, 1006, 1117 (I/O device error), 1295 / 1816
+# (quota), 1393 (corrupt), 1450. CHANGELOG [6.7.22]
+fn _io_flush_refused(r): i64 {
+    if (r == 0 - 22) { return 1; }                             # EINVAL, the same number everywhere
+    #ifdef CYRIUS_TARGET_MACOS
+    if (r == 0 - 45 || r == 0 - 102 || r == 0 - 78) { return 1; }   # ENOTSUP, EOPNOTSUPP, ENOSYS
+    #endif
+    #ifndef CYRIUS_TARGET_MACOS
+    if (r == 0 - 95 || r == 0 - 38) { return 1; }              # ENOTSUP = EOPNOTSUPP, ENOSYS
+    #endif
+    #ifdef CYRIUS_TARGET_WIN
+    if (r == 0 - 1) {
+        var e = syscall(0xF04B) & 0xFFFFFFFF;                  # GetLastError
+        if (e == 1 || e == 50) { return 1; }
+    }
+    #endif
+    return 0;
+}
+
 # stat a path into `buf`. agnos is length-carrying: (path, pathlen, statbuf).
 fn xstat(path, buf): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
+    if (path == 0) { return 0 - 14; }   # -EFAULT, as every other target answers (6.7.20: strlen(0) read address 0)
     var sn = strlen(path);
     return sys_stat(path, sn, buf);
     #endif
@@ -669,14 +741,31 @@ fn file_close(fd): i64 {
     return sys_close(fd);
 }
 
-# Read up to len bytes from fd into buf
+# Read up to len bytes from fd into buf. ONE request, passed as asked: on macOS a `len` over
+# INT_MAX is -EINVAL, and on Windows one of 4 GiB or more is cut mod 2^32 (see _io_rw_chunk).
 fn file_read(fd, buf, len): i64 {
     return sys_read(fd, buf, len);
 }
 
-# Write len bytes from buf to fd
+# Write len bytes from buf to fd. One request, as file_read: the "all" helpers below split it.
 fn file_write(fd, buf, len): i64 {
     return sys_write(fd, buf, len);
+}
+
+# The most ONE read(2) / write(2) request of an "all" loop below asks for: 1 GiB.
+#
+# ⛔ WHY. Every loop here passed the whole remainder to one request and looped only on a short
+# count. Linux caps a request at MAX_RW_COUNT (0x7ffff000) and answers short, so the loop went
+# round again; Darwin REFUSES a request over INT_MAX (-EINVAL, nothing moved), so on macOS
+# file_write_all / file_read_all / their _r forms / file_read_whole_into failed outright on a
+# buffer over 2 GiB - 1 bytes, and a single maximal alloc (ALLOC_MAX, 0x80000000) is one byte
+# over. Windows' ReadFile / WriteFile take a DWORD count, so a request of 4 GiB or more was cut
+# mod 2^32: an exact 4 GiB read asked for 0 bytes and looked like end of file. 1 GiB is under
+# all three limits, and each loop already takes a short count. Found by tula 1.6.1's macOS CI
+# (issues/archived/2026-11-05-tula-io-loops-one-request-over-int-max-fails-on-macos.md). CHANGELOG [6.7.19]
+fn _io_rw_chunk(n): i64 {
+    if (n > 1073741824) { return 1073741824; }
+    return n;
 }
 
 # Read entire file into buffer. Returns bytes read, or a negative errno.
@@ -693,7 +782,7 @@ fn file_read_all(path, buf, maxlen): i64 {
     if (fd < 0) { return fd; }
     var total: i64 = 0;
     loop {
-        var n = file_read(fd, buf + total, maxlen - total);
+        var n = file_read(fd, buf + total, _io_rw_chunk(maxlen - total));
         if (n < 0) { file_close(fd); return n; }
         if (n == 0) { break; }
         total += n;
@@ -712,11 +801,11 @@ fn file_read_all(path, buf, maxlen): i64 {
 # `< 0` accepted a truncated file as a good one. Measured on this tree under `ulimit -f 2`:
 # file_write_all(p, buf, 4096) returned 1024 and left a 1024-byte file. Anything promising
 # "all" loops HERE; the fd-level file_write / file_write_r keep the raw one-shot semantics
-# and say so. CHANGELOG [6.6.6]
+# and say so. CHANGELOG [6.6.6] Each request is at most 1 GiB (_io_rw_chunk). CHANGELOG [6.7.19]
 fn _io_write_full(fd, buf, len): i64 {
     var off = 0;
     while (off < len) {
-        var w = file_write(fd, buf + off, len - off);
+        var w = file_write(fd, buf + off, _io_rw_chunk(len - off));
         if (w < 0) { return w; }         # negative errno from the kernel
         if (w == 0) { return -5; }       # no forward progress → -EIO
         off += w;
@@ -754,8 +843,9 @@ fn file_write_all(path, buf, len): i64 {
 # `cyriusly use 9.9.9` on a 144,090-byte cyrius.cyml left a 65,535-byte file cut mid-line and
 # printed "Pinned" (its cap was 65535); `cyrius update` migrated a >32 KB cyrius.toml to a
 # truncated cyrius.cyml and then deleted the toml. The buffer here GROWS instead, so there is no
-# cap to be wrong about and no size to race against (no stat: Windows has no POSIX stat here,
-# and a stat-then-read races a writer anyway).
+# cap to be wrong about and no size to race against: the read to end of file is the only
+# length. The size the OPEN fd reports (lseek, _io_size_left) only picks the capacity to grow
+# to, so a file that changes size mid-read costs a growth, never a wrong answer.
 #
 # ⛔ AND A FAILED READ IS NOT END-OF-FILE. The first cut exited the loop on `n <= 0`, so a read
 # that errored — immediately, or after 40 KB — returned the bytes so far as if that were the
@@ -776,6 +866,17 @@ fn file_write_all(path, buf, len): i64 {
 # first buffer is 4 KiB instead of 64 KiB (every call cost 64 KiB of never-reclaimed bump heap,
 # even for a 2-byte file — kybernet's PID 1 re-reads its config on every SIGHUP).
 # CHANGELOG [6.6.7]
+#
+# ⛔ 6.7.19 — A READ TAKES THE FILE'S SIZE, NOT 2-4x IT. Every doubling allocated a new buffer
+# and kept the old one (the bump heap cannot free, and nothing called free_via), and a buffer
+# filled exactly was doubled before the read that would have seen end of file, so a read took
+# 4 KiB + 8 KiB + ... + the final capacity: measured 67,104,880 bytes of heap for a 2^24-byte
+# file (4.0x), 2.09x for 1,000,000 bytes (kii's 255 MB inputs cost 517 MB of RSS). Now the
+# first buffer is the size the open fd reports plus one byte, a full buffer reads one byte into
+# a local before it grows, and a buffer this call allocated grows in place on the bump heap
+# (realloc_via) while it fits the heap's current chunk, so a pipe that doubles to its end keeps
+# none of the sizes it passed through (past the chunk's end a growth copies, as any realloc does).
+# (issues/archived/2026-10-28-file-read-whole-keeps-outgrown-buffers.md) CHANGELOG [6.7.19]
 fn file_read_whole(path, len_out): i64 {
     return file_read_whole_max(path, ALLOC_MAX - 1, len_out);
 }
@@ -789,13 +890,23 @@ fn file_read_whole_max(path, max, len_out): i64 {
 }
 
 # `file_read_whole_max` with the buffers drawn from Allocator `a` (the `_a` convention — an
-# arena, or `fail_after_n_allocs(n)` in a test). CHANGELOG [6.6.7]
+# arena, or `fail_after_n_allocs(n)` in a test). CHANGELOG [6.6.7] On the bump heap
+# (default_alloc(), bump_allocator()) a buffer that must grow grows in place through
+# realloc_via; every other Allocator gets alloc + copy + free_via(a, ...) of the buffer it
+# outgrew, and a buffer allocated before the read failed goes back through free_via(a, ...).
+# CHANGELOG [6.7.19]
 fn file_read_whole_a(a, path, max, len_out): i64 {
     var rb[16];
     store64(&rb, 0);
     store64(&rb + 8, 0);
     var n = _io_read_whole(a, &rb, path, max);
-    if (n < 0) { store64(len_out, n); return 0; }
+    if (n < 0) {
+        # A buffer the read allocated before it failed (-EFBIG, a read error, a refused growth)
+        # is reachable from nowhere else: hand it back to `a`. CHANGELOG [6.7.19]
+        if (load64(&rb) != 0) { free_via(a, load64(&rb)); }
+        store64(len_out, n);
+        return 0;
+    }
     store64(len_out, n);
     return load64(&rb);
 }
@@ -807,6 +918,12 @@ fn file_read_whole_a(a, path, max, len_out): i64 {
 # — and the new { ptr, cap } is written back into `rb`, so take the pointer from `rb` AFTER the
 # call. Returns the byte count (data NUL-terminated), or a negative errno: -EFBIG when the file
 # is larger than `max`, -ENOMEM, -EINVAL, or the open's / read's errno. CHANGELOG [6.6.7]
+# It grows ONCE, to the size the open file reports plus one byte, and never to less than twice
+# the old `cap`: a fresh { 0, 0 } read writes back `cap` = size + 1, and a reused buffer that a
+# slowly growing file outgrows at least doubles, so re-reads cost log-many growths, not one each.
+# A source that reports no size (a pipe) doubles from 4 KiB. The caller's own buffer is copied
+# out of, never resized or freed; one the call allocated grows through the default allocator's
+# realloc, in place while it is the heap's top block. CHANGELOG [6.7.19]
 fn file_read_whole_into(rb, path, max): i64 {
     return _io_read_whole(default_alloc(), rb, path, max);
 }
@@ -817,53 +934,130 @@ fn _io_rw_fail(fd, err): i64 {
     return err;
 }
 
+# The bytes `fd` reports from its position to its end: a STARTING CAPACITY for
+# _io_read_whole, never a length (the read to end of file is the length). 0 when the fd reports
+# no size: a pipe, a console, /proc and most character devices answer an error or 0. A negative
+# errno when the seek that puts the position back fails. The position is read first and put
+# back, because on macOS /dev/fd/N and /dev/stdin open as a dup that SHARES the caller's offset:
+# the read starts where that fd stands, as it did before the seek. lseek is the one size call
+# every target has (Windows: SetFilePointerEx, where a pipe or a console answers -29), so no
+# target needs a stat, and it asks the file already open, so it cannot name another one.
+# CHANGELOG [6.7.19]
+fn _io_size_left(fd): i64 {
+    var pos = xlseek(fd, 0, 1);                           # SEEK_CUR
+    if (pos < 0) { return 0; }
+    var end = xlseek(fd, 0, 2);                           # SEEK_END (a failed seek moves nothing)
+    if (end < 0) { return 0; }
+    if (end != pos) {
+        var back = xlseek(fd, pos, 0);                    # SEEK_SET
+        if (back < 0) { return back; }
+    }
+    if (end <= pos) { return 0; }
+    return end - pos;
+}
+
+# The capacity _io_read_whole grows to once `cap` bytes are full and one more byte has arrived.
+# When the open file reported more than `cap` (`left`, _io_size_left), that size plus one slack
+# byte, so the read that fills it is followed by the read that sees end of file: ONE growth. But
+# never less than twice `cap`: a reused { ptr, cap } re-reading a file that grew by a few bytes
+# would otherwise get a fresh exact-size buffer on every read (measured: 200 re-reads of a file
+# growing 100 B each took 200 buffers and 4,011,200 B of bump heap), where doubling grows it
+# log-many times. A fresh read (`cap` 0) still takes exactly size + 1. With no size, or a file
+# that outgrew the one it reported, twice `cap` (at least 4096). Never past `max`.
+# CHANGELOG [6.7.19]
+fn _io_grow_cap(cap, left, max): i64 {
+    if (left > cap) {
+        var w = left + 1;
+        if (w < cap + cap) { w = cap + cap; }
+        if (w > max) { w = max; }
+        return w;
+    }
+    var ncap = cap + cap;
+    if (ncap < 4096) { ncap = 4096; }
+    if (ncap > max) { ncap = max; }
+    return ncap;
+}
+
+# 1 when _io_read_whole grows its buffer through realloc_via: a buffer this call allocated
+# (`own`) from the bump heap (default_alloc(), bump_allocator(): the realloc slot is
+# _bump_realloc, which grows the top block in place). Every other Allocator gets alloc + copy +
+# free_via: its realloc may be a stub that refuses, and poison_allocator()'s never quarantines
+# the block it outgrew, where free_via does. CHANGELOG [6.7.19]
+fn _io_grows_in_place(a, own): i64 {
+    if (own != 1) { return 0; }
+    if (load64(a + 8) != &_bump_realloc) { return 0; }
+    return 1;
+}
+
 # The one bounded reader behind every file_read_whole* entry point. See file_read_whole_into
 # for the { ptr, cap } contract.
-# ⚠ AT cap == max IT READS ONE MORE BYTE into a local — that is the only way to tell a file of
-# EXACTLY `max` bytes (EOF: success) from a larger one (a byte arrives: -EFBIG) without ever
-# growing the buffer past the ceiling.
+# ⚠ A FULL BUFFER (or none yet) READS ONE BYTE into a local before it grows. End of file there
+# means the buffer already holds the whole file, so nothing is allocated for it: an exactly full
+# buffer used to double before the read that would have seen end of file (a 2^24-byte file took
+# a 2^25-byte buffer it never used), and a file of EXACTLY `max` bytes is told from a larger one
+# (a byte arrives: -EFBIG) without growing past the ceiling. It also means a read that fails at
+# once (a directory: -EISDIR) allocates nothing. CHANGELOG [6.7.19]
+# ⚠ ON THE BUMP HEAP A BUFFER THIS CALL ALLOCATED GROWS THROUGH realloc_via: it is the top
+# block — nothing else allocates during the loop — and grows where it stands, so a source with
+# no size (a pipe, /proc) that doubles to its end costs its final capacity alone, not every
+# buffer it passed through (a pipe of 2^24 + 1 bytes took 67,104,880 bytes of heap, 4.0x; now
+# 33,554,440: the final capacity is under twice the file). That holds while the buffer fits the
+# heap's current chunk (Linux: the 256 MiB grain; macOS / Windows: the reserve, or the spill
+# chunk past it — CHANGELOG [6.7.21]); a growth past its end copies, as before (a 2^27 + 1 pipe:
+# 402,653,200, was 536,866,952). Every other Allocator gets alloc + copy + free_via
+# (_io_grows_in_place). The caller's own { ptr, cap } buffer is copied out of, never resized or
+# freed. CHANGELOG [6.7.19]
 fn _io_read_whole(a, rb, path, max): i64 {
     if (max < 0) { return 0 - 22; }                       # -EINVAL
     var fd = file_open(path, 0, 0);
     if (fd < 0) { return fd; }
-    if (load64(rb) == 0) {
-        var c0 = 4096;
-        if (c0 > max) { c0 = max; }
-        var b0 = alloc_via(a, c0 + 1);
-        if (b0 == 0) { return _io_rw_fail(fd, 0 - 12); }  # -ENOMEM
-        store64(rb, b0);
-        store64(rb + 8, c0);
-    }
+    var left = _io_size_left(fd);
+    if (left < 0) { return _io_rw_fail(fd, left); }
     var buf = load64(rb);
-    var cap = load64(rb + 8);
+    var cap = 0;
+    if (buf != 0) { cap = load64(rb + 8); }
     if (cap > max) { cap = max; }
+    var own = 0;                                          # 1 once `buf` is a buffer this call allocated
     var total = 0;
     loop {
         if (total == cap) {
-            if (cap == max) {
-                var one[8];
-                var m = file_read(fd, &one, 1);
-                if (m < 0) { return _io_rw_fail(fd, m); }
-                if (m > 0) { return _io_rw_fail(fd, 0 - 27); }  # -EFBIG
-                break;
+            var one[8];
+            var m = file_read(fd, &one, 1);
+            if (m < 0) { return _io_rw_fail(fd, m); }
+            if (m == 0) { break; }                        # end of file: `buf` holds all of it
+            if (cap >= max) { return _io_rw_fail(fd, 0 - 27); }  # -EFBIG
+            var ncap = _io_grow_cap(cap, left, max);
+            var nb = 0;
+            if (_io_grows_in_place(a, own) == 1) {
+                nb = realloc_via(a, buf, cap + 1, ncap + 1);  # the bump heap's top block grows in place
+                if (nb == 0) { return _io_rw_fail(fd, 0 - 12); }  # -ENOMEM
+            } else {
+                nb = alloc_via(a, ncap + 1);
+                if (nb == 0) { return _io_rw_fail(fd, 0 - 12); }  # -ENOMEM
+                if (total > 0) { memcpy(nb, buf, total); }
+                if (own == 1) { free_via(a, buf); }
             }
-            var ncap = cap + cap;
-            if (ncap < 4096) { ncap = 4096; }             # a caller's { ptr, 0 } must still grow
-            if (ncap > max) { ncap = max; }
-            var nb = alloc_via(a, ncap + 1);
-            if (nb == 0) { return _io_rw_fail(fd, 0 - 12); }  # -ENOMEM
-            memcpy(nb, buf, total);
+            own = 1;
             buf = nb;
             cap = ncap;
             store64(rb, nb);
             store64(rb + 8, ncap);
+            store8(buf + total, load8(&one));
+            total += 1;
+            continue;
         }
-        var n = file_read(fd, buf + total, cap - total);
+        var n = file_read(fd, buf + total, _io_rw_chunk(cap - total));
         if (n < 0) { return _io_rw_fail(fd, n); }
         if (n == 0) { break; }
         total += n;
     }
     file_close(fd);
+    if (buf == 0) {                                       # an empty file, no buffer given: room for the NUL
+        buf = alloc_via(a, 1);
+        if (buf == 0) { return 0 - 12; }                  # -ENOMEM
+        store64(rb, buf);
+        store64(rb + 8, 0);
+    }
     store8(buf + total, 0);
     return total;
 }
@@ -958,13 +1152,12 @@ fn _io_tmp_open(path): (i64, i64) {
 
 # The mode an atomic replace of `path` creates its temp at: the rwx bits `path` has now, else
 # (no file yet, or a target with no POSIX mode) 0644 — a new file ends up 0644 & ~umask anyway, so
-# its temp is never wider than the result. CHANGELOG [6.7.18]
+# its temp is never wider than the result. agnos asks too since 6.7.22: its creates take a mode, so
+# a 0600 file exists there, and a replace at the constant 0644 would widen it. CHANGELOG [6.7.18] [6.7.22]
 fn _io_tmp_mode(path): i64 {
     #ifndef CYRIUS_TARGET_WIN
-    #ifndef CYRIUS_TARGET_AGNOS
     var st[144];
     if (xstat(path, &st) == 0) { return load32(&st + STAT_MODE) & 0x1FF; }
-    #endif
     #endif
     return 0x1A4;
 }
@@ -991,8 +1184,9 @@ fn _io_tmp_taken(tmp, rc): i64 {
 # at `path`, and the temp was created at that mode & ~umask (`_io_tmp_mode`; 0644 & ~umask before
 # 6.7.18) — without this every replace lost what the umask took, which the open(O_TRUNC) writes
 # it replaced never did. rwx bits only: setuid/setgid are not
-# carried (a write clears them too). No existing file, or a target with no POSIX mode (Windows)
-# or no fchmod (agnos): nothing to keep, the default stands. CHANGELOG [6.6.6]
+# carried (a write clears them too). No existing file, or a target with no POSIX mode (Windows):
+# nothing to keep, the default stands. agnos has no umask, so the create already gave the temp the
+# whole mode, and no fchmod to give it again. CHANGELOG [6.6.6] [6.7.22]
 fn _io_keep_mode(fd, path): i64 {
     #ifndef CYRIUS_TARGET_WIN
     #ifndef CYRIUS_TARGET_AGNOS
@@ -1056,9 +1250,11 @@ fn _io_replace_target(path): i64 {
 
 # Crash-safe write of `len` bytes from `buf` to `path`. Writes a unique sibling
 # temp, loops the write until all bytes land (partial-write-safe), fsyncs, closes,
-# then atomically renames the temp over `path`. On ANY failure the temp is unlinked
-# and the negative errno is returned, leaving the original `path` intact. Returns
-# 0 on success. v6.4.58: the on-failure unlink is now real on EVERY target — xunlink
+# then atomically renames the temp over `path`. On ANY failure, a failed fsync included
+# (6.7.22), the temp is unlinked and the negative errno is returned, leaving the original
+# `path` intact. A filesystem that REFUSES the fsync, having nothing to flush, is no failure
+# (_io_flush_refused). Returns 0 on success.
+# v6.4.58: the on-failure unlink is now real on EVERY target — xunlink
 # routes to DeleteFileW (0xF035) on Windows, so no rare-path temp leak lingers there.
 # v6.6.6: an existing `path` keeps its permission bits (it used to come back 0644 & ~umask).
 # A SYMLINK at `path` is replaced by the new file, not written through — the safe default for
@@ -1074,7 +1270,8 @@ fn file_write_atomic(path, buf, len): i64 {
         xunlink(tmp);
         return wr;
     }
-    xfsync(fd);
+    var fr = _io_flush(fd);
+    if (fr < 0) { file_close(fd); xunlink(tmp); return fr; }   # failed: `path` keeps its bytes
     var cr = file_close(fd);
     if (cr < 0) { xunlink(tmp); return cr; }
     var rr = file_rename(tmp, path);
@@ -1142,14 +1339,21 @@ fn _io_under(root, rel, n): i64 {
 }
 
 # 1 when `root`/<the `n` bytes at `rel`> is a symlink (dangling or not), 0 otherwise; -12 on a
-# refused alloc. readlink, not lstat: routed on every POSIX peer and agnos (lib/fs.cyr is_symlink
-# is the same test).
+# refused alloc. readlink, not lstat: routed on every POSIX peer. agnos asks lstat (_agnos_is_link):
+# its readlink refused a target longer than these 8 bytes through kernel 1.57.17, so a directory link
+# read as no link and the containment below let a write through it. The same test as lib/fs.cyr's
+# is_symlink. CHANGELOG [6.7.22]
 fn _io_is_link_under(root, rel, n): i64 {
     var p = _io_under(root, rel, n);
     if (p == 0) { return 0 - 12; }
+    #ifdef CYRIUS_TARGET_AGNOS
+    return _agnos_is_link(p, strlen(p));
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
     var lb[8];
     if (xreadlink(p, &lb, 8) > 0) { return 1; }
     return 0;
+    #endif
 }
 
 # Why a normalised in-root path must not be written: 0 when it may, 5 when a component NAMES
@@ -1414,20 +1618,23 @@ fn file_create_exclusive(path, mode): i64 {
 
 # Does `path` name anything — a file, a directory or a symlink (dangling or not)? Not
 # following a final link, which is what O_EXCL's EEXIST means. Only the exclusive-create error
-# classification uses it (file_create_exclusive, _io_tmp_taken), and only on the two targets
-# whose refusal may not say EEXIST (agnos's bare -1; Windows' -EACCES — since 6.7.16 sys_open
-# answers -17 for a directory itself, so on Windows it is a backstop for a refusal of an existing
-# name that is no directory); elsewhere it answers 0 and is never called. CHANGELOG [6.7.16]
+# classification uses it (file_create_exclusive, _io_tmp_taken, and a Windows host's cxvm for a
+# guest's O_CREAT | O_EXCL open), and only on the two targets whose refusal may not say EEXIST
+# (agnos's bare -1; Windows' -EACCES — since 6.7.16 sys_open answers -17 for a directory itself,
+# so on Windows it is a backstop for a refusal of an existing name that is no directory);
+# elsewhere it answers 0 and is never called. CHANGELOG [6.7.16]
 fn _io_name_exists(path): i64 {
     #ifdef CYRIUS_TARGET_WIN
-    # GetFileAttributesW does not follow a final reparse point: a dangling link answers.
-    if (sys_access(path, 0) == 0) { return 1; }
+    # GetFileAttributesW (0xF019) asked itself: it does not follow a final reparse point, so a
+    # dangling link answers. sys_access follows the link since 6.7.21 (D5). CHANGELOG [6.7.21]
+    if (syscall(61465, path) != 4294967295) { return 1; }   # INVALID_FILE_ATTRIBUTES: absent
     return 0;
     #endif
     #ifdef CYRIUS_TARGET_AGNOS
     # lstat#102 (agnos 1.56.x+): stat that does NOT follow the final link, so a dangling one
-    # answers. (readlink cannot stand in for it: agnos refuses a buffer shorter than the
-    # target instead of truncating — measured on agnos-qemu 1.57.10.)
+    # answers. (readlink cannot stand in for it: it answers a link alone, and through agnos 1.57.17
+    # refused a buffer shorter than the target — measured on agnos-qemu 1.57.10.)
+    if (path == 0) { return 0; }   # a NULL name exists nowhere (6.7.20: strlen(0) read address 0)
     var pn = strlen(path);
     var st[64];
     if (sys_lstat(path, pn, &st) >= 0) { return 1; }
@@ -1499,9 +1706,16 @@ fn file_append_locked(path, buf, len): i64 {
     return n;
 }
 
-# Check if file exists (try to open read-only)
+# Check if file exists (try to open read-only). A DIRECTORY exists too, on every target (6.7.21's a13,
+# the agent's default, 6.7.16's D95 shape): Windows opens a directory only with
+# FILE_FLAG_BACKUP_SEMANTICS, which only O_DIRECTORY asks for, so the read-only open of one is -13
+# there and file_exists answered 0 — natively and for a cx guest on a Windows host — where Linux and
+# macOS answer 1. A -13 is asked once more with O_DIRECTORY: a directory opens; a name the program may
+# not open still reads as absent (on Linux and macOS that second open is refused as the first was).
+# CHANGELOG [6.7.21]
 fn file_exists(path): i64 {
     var fd = file_open(path, 0, 0);
+    if (fd == 0 - 13) { fd = file_open(path, O_DIRECTORY, 0); }
     if (fd < 0) { return 0; }
     file_close(fd);
     return 1;
@@ -1590,7 +1804,7 @@ fn file_read_all_r(path, buf, maxlen): Result {
     var total = 0;
     var rgo = 1;
     while (rgo == 1) {
-        var n = sys_read(fd, buf + total, maxlen - total);
+        var n = sys_read(fd, buf + total, _io_rw_chunk(maxlen - total));
         if (n < 0) { sys_close(fd); return Err(_io_errno_to_iorr(0 - n)); }
         if (n == 0) { rgo = 0; }
         else {
@@ -1631,12 +1845,21 @@ fn file_write_all_r(path, buf, len): Result {
 # no-free bump allocator every call that found a value also leaked a fresh copy. One read, one
 # buffer, for the life of the process.
 #
-# ⚠ THE HEAP BUFFER IS ALSO WHAT MAKES THE AGNOS GUARD UNNECESSARY. The old comment here
+# ⛔ FOR THE LIFE OF THE PROCESS MEANS OFF THE RESETTABLE HEAP. The block came from alloc(), and
+# alloc_reset() zeroes that memory and issues it again while `_env_blk` still names it: after a
+# reset every name read as unset, and once the program had allocated over it, getenv answered
+# whatever `NAME=value` the new owner wrote there (a request body's, in the server loop that
+# resets per request). So the block is a private anonymous mapping (`_env_map`), which no
+# reset touches. cx has no mapping (cyr_mmap refuses there): its block stays on the heap and
+# `_env_load` reads it again after a reset. The same shape as default_alloc()'s static vtable
+# (CHANGELOG [6.5.7]). CHANGELOG [6.7.19]
+#
+# ⚠ AN OFF-STACK BUFFER IS ALSO WHAT MAKES THE AGNOS GUARD UNNECESSARY. The old comment here
 # explained that the 8 KB `var buf[]` had to stay inside `#ifndef CYRIUS_TARGET_AGNOS` because
 # a function-local array in a statically-dead region STILL reserves stack at the prologue, and
-# agnos hands ring-3 only ~12 KB of init stack (agnoshi_147 #PF, CHANGELOG [6.1.12]). A heap
-# buffer reserves no frame at all, so that hazard is gone by construction — but the agnos
-# early-return stays, because agnos has no /proc at all and uses the init-stack envp instead.
+# agnos hands ring-3 only ~12 KB of init stack (agnoshi_147 #PF, CHANGELOG [6.1.12]). A mapped
+# (or heap) buffer reserves no frame at all, so that hazard is gone by construction — but the
+# agnos early-return stays, because agnos has no /proc at all and uses the init-stack envp instead.
 # v6.5.45: `_env_load`'s macOS branch reads the init-stack envp through the args peer's argv
 # anchor, so io.cyr must include its definer rather than free-ride on the caller's include order
 # (self-sufficient modules). args_macos.cyr is standalone, so there is no cycle.
@@ -1646,10 +1869,139 @@ include "lib/args_macos.cyr"
 
 var _env_blk = 0;      # cached environ bytes (0 = not loaded yet)
 var _env_len = 0 - 1;  # cached length; -1 = not loaded, 0 = loaded-but-empty/unavailable
+#ifdef CYRIUS_TARGET_CX
+var _env_resets = 0;   # cx: the heap's alloc_reset() count when the block was read
+#endif
+
+# `n` bytes for the environment block: a private anonymous mapping, which alloc_reset() never
+# rewinds; 0 when refused (each caller's failure path leaves the cache unset, so a later call
+# retries). The heap's single-allocation bound, ALLOC_MAX, still applies, as it did when the
+# block was alloc()'d — and so does lowering it to refuse every allocation (io_refused_alloc.tcyr).
+# cx answers from the heap: cyr_mmap refuses there, and `_env_load` re-reads the block after a
+# reset instead. On cx it is the GLOBAL heap (`_alloc_unscoped`): a first getenv inside an
+# alloc_push scope put the block in the scope, whose reset no `_cx_heap_resets` count sees, and
+# getenv then read the scope's next owner's bytes. CHANGELOG [6.7.19]
+fn _env_map(n): i64 {
+    #ifdef CYRIUS_TARGET_CX
+    return _alloc_unscoped(n);
+    #endif
+    #ifndef CYRIUS_TARGET_CX
+    if (n > ALLOC_MAX) { return 0; }
+    return mmap_anon(n);
+    #endif
+}
+
+# Give back a block `_env_map(n)` answered (the growth path's outgrown buffer, a failed load's).
+# On cx it is heap, which the bump allocator never frees one block of. CHANGELOG [6.7.19]
+fn _env_unmap(p, n): i64 {
+    #ifndef CYRIUS_TARGET_CX
+    cyr_munmap(p, n);
+    #endif
+    return 0;
+}
+
+# A cx guest's environment is the one cxvm serves: cxvm's OWN process environment, on every host
+# (6.7.20's D16). Two cx host calls carry it, at cyrius-private numbers above x86_64 Linux's table and
+# the PE reroutes' 0xF0xx band; programs/cxvm.cyr serves them (it includes this file, so both sides
+# read one definition):
+#   _CX_SYS_ENVIRON (buf, cap)        -> the block's length in bytes, and when `buf` is not 0 its first
+#                                        min(length, cap) bytes copied there — NUL-terminated
+#                                        `NAME=value` entries, as /proc/self/environ holds them
+#   _CX_SYS_GETENV  (name, buf, cap)  -> the length of `name`'s value as the HOST looks it up (on
+#                                        Windows case-insensitively, as getenv is there natively), or
+#                                        -2 (-ENOENT) when it is not set; the same copy
+# Calls, not a virtual /proc/self/environ fd: no path that a host can lack (a Mac) or a local user can
+# plant (a Windows drive's root), no fake fd to keep apart from the host's through read / close /
+# lseek / fstat / dup, and a per-name call because Windows looks a name up case-insensitively, which
+# a scan of the block cannot.
+# Until 6.7.20 a guest opened /proc/self/environ through cxvm's host open: on a Linux host that read
+# cxvm's environment, but a Mac has no /proc and Windows none either, so there every variable read as
+# unset — and on Windows the open reached `\proc\self\environ` on the current drive, a path any local
+# user can create (measured on cass: a planted C:\proc\self\environ became the guest's environment).
+# A cxvm older than 6.7.20 answers both calls -38, so a guest sees no environment there. CHANGELOG [6.7.20]
+const _CX_SYS_ENVIRON = 0x10000;
+const _CX_SYS_GETENV = 0x10001;
+
+#ifdef CYRIUS_TARGET_CX
+# _env_load's cx arm: the block cxvm serves, asked for its length and then read whole into a block
+# from `_env_map`. Every failure — an older cxvm's -38, a refused block, a length that changed between
+# the two calls — leaves the cache unset, so a later call asks again (the 6.6.7 rule below); an empty
+# environment is cached, as macOS's is. No /proc path is opened. CHANGELOG [6.7.20]
+fn _env_load_cx(): i64 {
+    var need = syscall(_CX_SYS_ENVIRON, 0, 0);
+    if (need < 0) { _env_len = 0 - 1; return 0; }
+    if (need == 0) { return 0; }
+    var buf = _env_map(need);
+    if (buf == 0) { _env_len = 0 - 1; return 0; }
+    if (syscall(_CX_SYS_ENVIRON, buf, need) != need) { _env_len = 0 - 1; return 0; }
+    _env_blk = buf;
+    _env_len = need;
+    return 0;
+}
+
+# getenv's cx arm: `name`'s value as cxvm's host looks it up, in a heap buffer sized to it, or 0 when
+# it is not set (or the buffer could not be allocated, or an older cxvm answered -38). A set and empty
+# variable answers "". CHANGELOG [6.7.20]
+fn _getenv_cx(name): i64 {
+    var need = syscall(_CX_SYS_GETENV, name, 0, 0);
+    if (need < 0) { return 0; }
+    var buf = alloc(need + 1);
+    if (buf == 0) { return 0; }
+    if (syscall(_CX_SYS_GETENV, name, buf, need) != need) { return 0; }
+    store8(buf + need, 0);
+    return buf;
+}
+#endif
+
+# _env_load's Linux and macOS arms: the environment the kernel placed on the initial stack — `envp`,
+# a NULL-terminated array of `NAME=value` strings — flattened into one mapped block of NUL-terminated
+# entries, the bytes /proc/self/environ holds, so `getenv`'s scan is the same for both. Every entry,
+# however many (the stack holds what exec was given): the macOS arm stopped after 4,097 and every
+# later variable read as unset (measured on ecb and ach with 5,000). A refused block leaves the
+# cache unset, so a later call retries (6.6.7); an empty environment is cached. No open, no fd.
+# CHANGELOG [6.7.21]
+fn _env_load_vec(envp): i64 {
+    var tot = 0;
+    var i = 0;
+    var e = load64(envp);
+    while (e != 0) {
+        tot += strlen(e) + 1;
+        i += 1;
+        e = load64(envp + i * 8);
+    }
+    if (tot == 0) { return 0; }
+    var buf = _env_map(tot);
+    if (buf == 0) { _env_len = 0 - 1; return 0; }
+    var o = 0;
+    var l = 0;
+    i = 0;
+    e = load64(envp);
+    while (e != 0) {
+        l = strlen(e) + 1;
+        memcpy(buf + o, e, l);
+        o += l;
+        i += 1;
+        e = load64(envp + i * 8);
+    }
+    _env_blk = buf;
+    _env_len = o;
+    return 0;
+}
 
 fn _env_load(): i64 {
+    #ifdef CYRIUS_TARGET_CX
+    # A reset since the read zeroed the block and issues its memory again. CHANGELOG [6.7.19]
+    if (_env_len >= 0) { if (_env_resets != _cx_heap_resets) { _env_blk = 0; _env_len = 0 - 1; } }
+    _env_resets = _cx_heap_resets;
+    #endif
     if (_env_len >= 0) { return 0; }
     _env_len = 0;
+    # A cx guest was the fourth member of the class below: compiled for x86_64 Linux, it took the
+    # /proc path on every host, so on a Mac's and a Windows host's cxvm it saw no environment. It
+    # reads the block cxvm serves (_env_load_cx above). CHANGELOG [6.7.20]
+    #ifdef CYRIUS_TARGET_CX
+    return _env_load_cx();
+    #endif
     # ⛔ v6.5.45 — macOS HAS NO /proc, so the open below failed, `_env_len` stayed 0, and
     # `getenv` returned 0 for EVERY name on a process whose environment was fully populated.
     # A silent wrong answer, not a crash: every consumer reading the environment on macOS
@@ -1684,35 +2036,20 @@ fn _env_load(): i64 {
     var menvp = mb + 8 + (margc + 1) * 8;
     #endif
     # Flatten the NULL-terminated char** into the same NUL-separated blob the /proc path
-    # produces, so the matching loop in `getenv` is untouched and both targets share it.
-    var mtot = 0;
-    var mi = 0;
-    var me = load64(menvp);
-    while (me != 0) {
-        mtot += strlen(me) + 1;
-        mi += 1;
-        if (mi > 4096) { break; }        # a runaway array means the anchor is wrong; stop.
-        me = load64(menvp + mi * 8);
-    }
-    if (mtot == 0) { return 0; }
-    var mbuf = alloc(mtot);
-    if (mbuf == 0) { _env_len = 0 - 1; return 0; }   # unset, so a later call retries (6.6.7)
-    var mo = 0;
-    mi = 0;
-    me = load64(menvp);
-    while (me != 0) {
-        var ml = strlen(me);
-        memcpy(mbuf + mo, me, ml);
-        mo += ml;
-        store8(mbuf + mo, 0);
-        mo += 1;
-        mi += 1;
-        if (mi > 4096) { break; }
-        me = load64(menvp + mi * 8);
-    }
-    _env_blk = mbuf;
-    _env_len = mo;
-    return 0;
+    # produces, so the matching loop in `getenv` is untouched and both targets share it — every
+    # entry: it stopped after 4,097 ("a runaway array means the anchor is wrong"), so a larger
+    # environment lost every later variable. CHANGELOG [6.7.21]
+    return _env_load_vec(menvp);
+    #endif
+    # 6.7.21: a Linux executable reads the entry stack's envp — past argv and its NULL — through the
+    # anchor its landing stored (lib/syscalls_linux_common.cyr's `_args_sp0`), as macOS does above:
+    # no /proc, no fd, so a chroot without /proc and a process with no free descriptor see their
+    # environment (an `object;` program linked by cyrld too: its `_start` stores the anchor). The
+    # anchor is 0 only where no landing ran (a `shared;` / `object;` image loaded by a foreign host,
+    # and a `kernel;` image), which reads /proc/self/environ below. CHANGELOG [6.7.21]
+    #ifdef CYRIUS_TARGET_LINUX
+    var lsp = _args_sp0;
+    if (lsp != 0) { return _env_load_vec(lsp + 8 + (load64(lsp) + 1) * 8); }
     #endif
     # ⚠ 6.6.7: EVERY failure on the /proc path — the open, either allocation, a read error —
     # leaves the cache UNSET (`_env_len = -1`) so a later call retries. `_env_len = 0` is
@@ -1721,30 +2058,32 @@ fn _env_load(): i64 {
     # genuinely empty or unavailable environment (the macOS arm above) may cache 0. The two
     # allocations were also unchecked, so a refused alloc() put the read (or the growth
     # memcpy) through NULL — the same shape as file_read_whole's. CHANGELOG [6.6.7]
+    #ifndef CYRIUS_TARGET_CX
     var fd = file_open("/proc/self/environ", 0, 0);
     if (fd < 0) { _env_len = 0 - 1; return 0; }
     # Grow-and-read to EOF. /proc files are not stat-sizeable, so the only honest
     # termination is a short read. Doubling keeps this O(log n) allocations.
     var cap = 16384;
-    var buf = alloc(cap);
+    var buf = _env_map(cap);
     if (buf == 0) { file_close(fd); _env_len = 0 - 1; return 0; }
     var n = 0;
     var done = 0;
     while (done == 0) {
-        var got = file_read(fd, buf + n, cap - n);
+        var got = file_read(fd, buf + n, _io_rw_chunk(cap - n));
         # v6.6.6: a read ERROR is not EOF. Folding the two cached a PREFIX of the environment
         # forever — every later getenv answering from a block that stops mid-variable, with no
         # way to tell that from a genuinely short environ. Leave the cache unset instead, the
         # same answer an open failure gives, so a later call retries. CHANGELOG [6.6.6]
-        if (got < 0) { file_close(fd); _env_len = 0 - 1; return 0; }
+        if (got < 0) { _env_unmap(buf, cap); file_close(fd); _env_len = 0 - 1; return 0; }
         if (got == 0) { done = 1; }
         else {
             n += got;
             if (n >= cap) {
                 var ncap = cap * 2;
-                var nb = alloc(ncap);
-                if (nb == 0) { file_close(fd); _env_len = 0 - 1; return 0; }
+                var nb = _env_map(ncap);
+                if (nb == 0) { _env_unmap(buf, cap); file_close(fd); _env_len = 0 - 1; return 0; }
                 memcpy(nb, buf, n);
+                _env_unmap(buf, cap);
                 buf = nb;
                 cap = ncap;
             }
@@ -1754,16 +2093,20 @@ fn _env_load(): i64 {
     _env_blk = buf;
     _env_len = n;
     return 0;
+    #endif
 }
 
 # The whole environment `getenv` reads, as one block of NUL-terminated `NAME=value` entries (read
-# once and cached: /proc/self/environ on Linux, the entry-stack envp on macOS). Answers the block's
-# address and stores its length in bytes at `lenp` (when `lenp` is not 0); answers 0, storing 0,
-# when there is no block: an empty or unreadable environment, and on Windows and agnos, where
-# `getenv` asks the system one name at a time (on Windows a `/proc/self/environ` read would open
-# `\proc\self\environ` on the current drive, a path any local user can create). The block is shared:
-# read it, never write it. A program forwarding its environment to a child builds the child's envp
-# from it rather than opening /proc itself, which macOS does not have. CHANGELOG [6.7.16]
+# once and cached: the entry-stack envp on Linux (6.7.21; /proc/self/environ where no landing ran)
+# and macOS, and on cx the block cxvm serves — its own environment, on every host, 6.7.20's D16).
+# Answers the block's address and stores its length in bytes at `lenp` (when `lenp` is not 0);
+# answers 0, storing 0, when there is no block: an empty or unreadable environment, and on Windows
+# and agnos, where `getenv` asks the system one name at a time (on Windows a `/proc/self/environ`
+# read would open `\proc\self\environ` on the current drive, a path any local user can create). The
+# block is shared: read it, never write it. It is not on the alloc() heap, so alloc_reset() leaves
+# it whole (6.7.19; on cx, whose block is heap, a call after a reset reads the environment again and
+# answers the new block). A program forwarding its environment to a child builds the child's envp
+# from it rather than opening /proc itself, which macOS does not have. CHANGELOG [6.7.16] [6.7.21]
 fn env_block(lenp): i64 {
     if (lenp != 0) { store64(lenp, 0); }
     #ifdef CYRIUS_TARGET_WIN
@@ -1778,9 +2121,53 @@ fn env_block(lenp): i64 {
     return _env_blk;
 }
 
+#ifdef CYRIUS_TARGET_WIN
+# getenv's Windows arm: the value of `name` as UTF-8 in a heap buffer sized to it, or 0 when it is
+# not set (or a buffer could not be allocated). The name and the value are UTF-16 to Windows: the
+# name is written as its characters (`_win_wide`) and the value read back as UTF-8
+# (`_win_u8_from_wide`, lib/syscalls_windows.cyr), so a well-formed UTF-8 value a cyrius parent set
+# (`exec_env`, `async_spawn_process`) comes back byte for byte, and a byte that begins no UTF-8
+# sequence comes back as its Latin-1 character's UTF-8, 0x97 as C2 97 (6.7.19's a13;
+# GetEnvironmentVariableA answered in the ANSI code page, where a character with no form there was
+# lost). GetEnvironmentVariableW (0xF050) answers the size it needs, its NUL included, when the
+# buffer is too small, so the first call, with no buffer, is 0 only for a name that is not set (1
+# for a set and empty one); with room it answers the units it wrote, without the NUL. A value that
+# grew between the two calls is asked for again at its new size, and one that was emptied or removed
+# between them is sized once more (four rounds at most). 6.7.19: it read into a fixed 4,096-byte
+# buffer and answered 0, the "not set" answer, for a set and empty value and for every value of
+# 4,096 bytes or more. CHANGELOG [6.7.19]
+fn _getenv_win(name): i64 {
+    var wname = _win_wide(name);
+    if (wname == 0) { return 0; }
+    var need = syscall(0xF050, wname, 0, 0);
+    var tries = 0;
+    while (need > 0 && tries < 4) {
+        var buf = alloc(need * 2);
+        if (buf == 0) { return 0; }
+        var got = syscall(0xF050, wname, buf, need);
+        if (got < need) {
+            if (got > 0 || need == 1) { return _win_u8_from_wide(buf, got); }
+            need = syscall(0xF050, wname, 0, 0);        # none of a longer value: it changed
+        } else {
+            need = got;                                  # it grew: the size it needs now
+        }
+        tries = tries + 1;
+    }
+    return 0;
+}
+#endif
+
 # Read environment variable by name. Returns pointer to a heap copy of the value, or 0 if
-# not found (or if that copy could not be allocated — v6.6.8).
-# Reads from /proc/self/environ (null-separated KEY=VALUE pairs).
+# not found (or if that copy could not be allocated — v6.6.8). A variable that is set and empty
+# answers "" (a pointer to a NUL), on Windows too since 6.7.19 (`_getenv_win`; it answered 0).
+# Reads the entry stack's envp on Linux (6.7.21; /proc/self/environ where no landing ran) and
+# macOS, once, as null-separated KEY=VALUE pairs: the block `env_block` answers. alloc_reset()
+# does not disturb it, so a call after a reset answers what a call before it did (only the copies
+# already handed out are the reset's). Windows has no such block: each call asks the system for
+# the one name (`_getenv_win`), so a variable this process set since is seen. A cx guest asks
+# cxvm for the one name (`_getenv_cx`), which looks it up in its own environment as its host does
+# — on a Windows host case-insensitively, so `PATH` finds `Path` there as a native getenv does
+# (6.7.20's D16). CHANGELOG [6.7.19] [6.7.20] [6.7.21]
 fn getenv(name): i64 {
     # agnos has no /proc/self/environ; the kernel stages envp on the exec init
     # stack (agnos 1.43.2). Delegate to args_agnos.cyr's _agnos_getenv, which
@@ -1797,17 +2184,12 @@ fn getenv(name): i64 {
     # and NOTHING in the stdlib ever called it. An earlier draft of the comment above this
     # function asserted "Windows is served"; it was repeating the filing rather than checking,
     # and the reroute existing is not the same as the stdlib using it.
-    # GetEnvironmentVariableA(name, buf, size) returns the character count written, excluding
-    # the NUL, or 0 when the variable does not exist — so 0 is an honest miss, not an error.
     #ifdef CYRIUS_TARGET_WIN
     alloc_init();
-    var wbuf = alloc(4096);
-    if (wbuf == 0) { return 0; }
-    var wn = syscall(0xF015, name, wbuf, 4096);
-    if (wn <= 0) { return 0; }
-    if (wn >= 4096) { return 0; }        # truncated: refuse rather than hand back a cut value
-    store8(wbuf + wn, 0);
-    return wbuf;
+    return _getenv_win(name);
+    #endif
+    #ifdef CYRIUS_TARGET_CX
+    return _getenv_cx(name);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     _env_load();

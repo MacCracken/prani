@@ -11,13 +11,13 @@
 17 `.cyr` library modules under `src/` (dependency-ordered; bundled into
 `dist/prani.cyr`), the first being `real.cyr`, the float format
 ([ADR-0010](../adr/0010-two-float-formats.md)): f64 by default, f32 under
-`PRANI_F32`. The 13 modules that do arithmetic each have a generated f64 build in
-`src/f64/`. `math.rs` folded into the `pr_*` primitives; `lib.rs` had no logic.
+`PRANI_F32`. Both builds compile these files. `math.rs` folded into the `pr_*`
+primitives; `lib.rs` had no logic.
 
 ```text
 prani/ src/
   L0  error.cyr        — PRANI_ERR_* codes, prani_from_svara, tolerances, is_finite,
-                         the allocation funnel (prani_alloc / _vec_new / _vec_push, ADR-0008)
+                         the allocation funnel (prani_alloc and the prani_vec_* helpers, ADR-0008)
       logging.cyr      — prani_log_* wrappers over sakshi (the `tracing` replacement)
       rng.cyr          — PrRng: PCG32 PRNG (stochastic synthesis)
       dsp.cyr          — DcBlocker (applied to every synthesis buffer)
@@ -79,14 +79,12 @@ vec of output samples, reals (f64, or f32 under PRANI_F32; or a negative PRANI_E
 
 ## Key Dependencies (Cyrius distlib bundles)
 
-> Tags are volatile; `cyrius.cyml` is the source of truth and
-> [`development/state.md`](../development/state.md) carries the live set. Listed
-> here for the shape of the stack, current as of 2.1.2.
+> The shape of the stack, without versions: `cyrius.cyml` pins them, and
+> [`development/state.md`](../development/state.md) lists the current set.
 
-- **svara** 3.14.0 — glottal source, formant filter, vocal tract, vowel target
-- **naad** 2.3.5 — biquad filters (NoiseOnly bandpass shaping;
-  `NAAD_FILTER_BANDPASS`)
-- **hisab** 3.5.0 — `ease_in_out_smooth` (envelope curves)
-- **goonj** 2.3.2 — referenced transitively by svara/naad
-- **sakshi** 2.5.10, a stdlib leaf since 2.1.2 — called by svara, goonj and
-  directly by `src/logging.cyr`
+- **svara** — glottal source, formant filter, vocal tract, vowel target
+- **naad** — biquad filters (NoiseOnly bandpass shaping; `NAAD_FILTER_BANDPASS`)
+- **hisab** — `ease_in_out_smooth` (envelope curves)
+- **goonj** — referenced transitively by svara/naad
+- **sakshi** — called by svara, goonj and directly by `src/logging.cyr`; a stdlib leaf
+  since 2.1.2, not a package

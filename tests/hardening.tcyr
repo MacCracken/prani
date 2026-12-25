@@ -15,33 +15,20 @@ include "lib/naad.cyr"
 include "lib/svara.cyr"
 include "src/real.cyr"
 include "src/error.cyr"
-include "src/f64/error.cyr"
 include "src/logging.cyr"
 include "src/rng.cyr"
-include "src/f64/rng.cyr"
 include "src/dsp.cyr"
-include "src/f64/dsp.cyr"
 include "src/spatial.cyr"
-include "src/f64/spatial.cyr"
 include "src/vocalization.cyr"
 include "src/fatigue.cyr"
-include "src/f64/fatigue.cyr"
 include "src/emotion.cyr"
-include "src/f64/emotion.cyr"
 include "src/sequence.cyr"
-include "src/f64/sequence.cyr"
 include "src/species.cyr"
-include "src/f64/species.cyr"
 include "src/bridge.cyr"
-include "src/f64/bridge.cyr"
 include "src/tract.cyr"
-include "src/f64/tract.cyr"
 include "src/voice.cyr"
-include "src/f64/voice.cyr"
 include "src/preset.cyr"
-include "src/f64/preset.cyr"
 include "src/stream.cyr"
-include "src/f64/stream.cyr"
 include "src/ffi.cyr"
 include "tests/realt.cyr"
 
@@ -268,23 +255,19 @@ assert_eq(prani_is_err(hb_out), 0, "control: the call still succeeds");
 assert_eq(vec_len(hb_out), 2205, "control: and still returns 0.05 s of audio");
 # 2.2.1 (audit D3): this group's only bound was "under 1 MB" against a 16-byte
 # regression, and a SynthesisOptions per block survived every suite. The exact
-# test: 0.05 s (2205 samples, 3 blocks of 882) and 0.07 s (3087, 4 blocks) put
-# every buffer in the same capacity class (4096 and 1024 slots), so their
-# difference is what ONE more block costs -- one svara_glottal_new, svara's, and
-# nothing of prani's. One SynthesisOptions per block would add 16 bytes to it.
+# test: 0.05 s (2205 samples, 3 blocks) against 0.07 s (3087, 4 blocks). Since 2.4.0
+# the output is allocated once, at its length, and the tract keeps its glottal
+# source, so the difference is the 882 samples more, 8 bytes each, and nothing else.
+# One SynthesisOptions per block would add 16 bytes to it.
 assert_eq(hb_used < 1000000, 1, "one 0.05 s call stays under 1 MB retained");
 var hb7 = crvoice_new(PRANI_SP_WOLF);
 crvoice_vocalize(hb7, PRANI_VOC_HOWL, H_SR, pr_of64(0x3FB1EB851EB851EC));   # warm, 0.07 s
 var hb7_before = alloc_used();
 var hb7_out = crvoice_vocalize(hb7, PRANI_VOC_HOWL, H_SR, pr_of64(0x3FB1EB851EB851EC));
 var hb7_used = alloc_used() - hb7_before;
-var hb_g0 = alloc_used();
-var hb_g = svara_glottal_new(f64_from(400), pr_to64(H_SR));
-var hb_glottal = alloc_used() - hb_g0;
-assert_eq(vec_len(hb7_out) > 2646, 1, "control: 0.07 s is a fourth block (2646 = 3 x 882)");
-assert_gt(hb_glottal, 0, "control: a svara source allocates, so the equality below is not 0 = 0");
-assert_eq(hb7_used - hb_used, hb_glottal,
-  "one more 20 ms block costs exactly one svara_glottal_new, nothing of prani's");
+assert_eq(vec_len(hb7_out), 3087, "control: 0.07 s is a fourth block (2646 = 3 x 882)");
+assert_eq(hb7_used - hb_used, (3087 - 2205) * 8,
+  "one more 20 ms block costs its samples and nothing else");
 
 # ================================================================
 # F12 (CRITICAL, 2.0.5) -- the WHOLE band (1000, 7500] aborted the process.
@@ -459,8 +442,9 @@ assert_eq(CreatureVoice_species(hback), PRANI_SP_WOLF, "control: and round-trips
 # Through bayan 1.5.13 the four hand-written decoders took the FIRST of two equal
 # keys and read `00` as 0, so `{"species":1,"species":0,...}` restored a dog from
 # a document that also said wolf. The rule is bayan's (RFC 8259 section 6 for the
-# zero); this group pins what it does to prani's decoders. The #derive decoders
-# are the compiler's scanner, which still takes the LAST key and accepts `05`.
+# zero); this group pins what it does to prani's decoders. The #derive decoders are
+# the compiler's scanner, which refuses a second key since cyrius 6.7.21 (it took the
+# LAST one before) and still accepts `05`.
 # ================================================================
 # Returns `doc` with its opening brace replaced by `lead`, which reopens it.
 fn h_with_lead(doc, lead) {
@@ -504,6 +488,331 @@ var hd_zero_bad = "{\"name\":\"P\",\"species\":0,\"size\":4607182418800017408,\"
 assert_eq(prani_is_err(preset_from_json_str(hd_zero_ok)), 0, "control: the same preset with a plain 0 decodes");
 assert_eq(prani_is_err(preset_from_json_str(hd_zero_bad)), 1, "preset: a leading zero (00) refuses the document");
 
+# h_first_twice(doc) -- `doc` with its first member written twice, the first time as 1.
+fn h_first_twice(doc) {
+    var sb = str_builder_new();
+    var e = 1;
+    while (load8(doc + e) != 58) { e = e + 1; }   # the ':' after the first key
+    var i = 0;
+    while (i < e) { str_builder_putc(sb, load8(doc + i)); i = i + 1; }
+    str_builder_add_cstr(sb, ":1,");
+    str_builder_add_cstr(sb, doc + 1);
+    return str_data(str_builder_build(sb));
+}
+# h_derived(enc, dec) -- how a derived codec takes a zero-filled struct's own document
+# (1 when it decodes) and the same document with its first member written twice (2 more
+# when it answers 0). 3 is both. In the f32 build `dec` is prani's wrapper over it.
+fn h_derived(enc, dec) {
+    var h = alloc(256);
+    memset(h, 0, 256);
+    var sb = str_builder_new();
+    fncall2(enc, h, sb);
+    var doc = str_data(str_builder_build(sb));
+    var r = 0;
+    if (fncall1(dec, doc) > 0) { r = 1; }
+    if (fncall1(dec, h_first_twice(doc)) == 0) { r = r + 2; }
+    return r;
+}
+test_group("a duplicate key refuses a derived decoder's document too (cyrius 6.7.21)");
+assert_eq(h_derived(&PrRng_to_json, &PrRng_from_json_str), 3, "PrRng");
+assert_eq(h_derived(&DcBlocker_to_json, &DcBlocker_from_json_str), 3, "DcBlocker");
+assert_eq(h_derived(&FatigueState_to_json, &FatigueState_from_json_str), 3, "FatigueState");
+assert_eq(h_derived(&FatigueModifiers_to_json, &FatigueModifiers_from_json_str), 3, "FatigueModifiers");
+assert_eq(h_derived(&PrEmotion_to_json, &PrEmotion_from_json_str), 3, "PrEmotion");
+assert_eq(h_derived(&PrEmotionOut_to_json, &PrEmotionOut_from_json_str), 3, "PrEmotionOut");
+assert_eq(h_derived(&IntentModifiers_to_json, &IntentModifiers_from_json_str), 3, "IntentModifiers");
+assert_eq(h_derived(&SpeciesParams_to_json, &SpeciesParams_from_json_str), 3, "SpeciesParams");
+assert_eq(h_derived(&CallElement_to_json, &CallElement_from_json_str), 3, "CallElement");
+assert_eq(h_derived(&CallBout_to_json, &CallBout_from_json_str), 3, "CallBout");
+
+# ================================================================
+# 2.4.0 -- what else a JSON document may hold. bayan 1.11.2 made a string's bytes and
+# a number's size the parser's to check, and cyrius 6.7.21 made the #derive decoders
+# read a document to its closing brace or not at all. Through 2.3.3 on cyrius 6.7.18 every
+# document refused below decoded, except by the hand-written decoders those of h_shape,
+# h_lax and h_whole, a 2^63 or a 1.5 in an integer field, and an 05. A derived decoder read past the end of a
+# document cut inside a key, which could end the process, and an unread 2^63 refused the document.
+# ================================================================
+# h_member(doc, key, val) -- `doc` with the member "key":"val" put before its first.
+# Each of the two is up to 7 raw bytes, packed low byte first.
+fn h_member(doc, key, val) {
+    var kb: i64[2];
+    var vb: i64[2];
+    kb[0] = key; kb[1] = 0;
+    vb[0] = val; vb[1] = 0;
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"");
+    str_builder_add_cstr(sb, &kb);
+    str_builder_add_cstr(sb, "\":\"");
+    str_builder_add_cstr(sb, &vb);
+    str_builder_add_cstr(sb, "\",");
+    str_builder_add_cstr(sb, doc + 1);
+    return str_data(str_builder_build(sb));
+}
+# h_strings(dec, doc, refusal) -- how a decoder takes text in a member it does not read.
+# 1 a UTF-8 value and 2 an escaped tab decode; 4 a raw tab and 8 the lone byte 0xE9
+# refuse the document, and so do 16 and 32, the same two in a key. 63 is all six.
+fn h_strings(dec, doc, refusal) {
+    var r = 0;
+    if (fncall1(dec, h_member(doc, 120, 0xA9C3)) > 0) { r = r + 1; }
+    if (fncall1(dec, h_member(doc, 120, 0x745C)) > 0) { r = r + 2; }
+    if (fncall1(dec, h_member(doc, 120, 9)) == refusal) { r = r + 4; }
+    if (fncall1(dec, h_member(doc, 120, 0xE9)) == refusal) { r = r + 8; }
+    if (fncall1(dec, h_member(doc, 9, 120)) == refusal) { r = r + 16; }
+    if (fncall1(dec, h_member(doc, 0xE9, 120)) == refusal) { r = r + 32; }
+    return r;
+}
+# h_nested(doc, n) -- `doc` with a first member of n arrays, one inside the next.
+fn h_nested(doc, n) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"x\":");
+    var i = 0;
+    while (i < n) { str_builder_putc(sb, 91); i = i + 1; }
+    i = 0;
+    while (i < n) { str_builder_putc(sb, 93); i = i + 1; }
+    str_builder_add_cstr(sb, ",");
+    str_builder_add_cstr(sb, doc + 1);
+    return str_data(str_builder_build(sb));
+}
+# h_shape(dec, doc, refusal) -- how a decoder takes a member that is not one. 1 a key
+# with no colon, 2 a key with no value and 4 a key with no quotes refuse the document;
+# 8 a member that makes it 128 levels deep decodes, and 16 one that makes it 129 does
+# not. 32 a key with two colons, 64 a bracket closed by the wrong kind and 128 a comma
+# missing right after a number or a true refuse it too, and so does 256 its first key
+# again, spelled with an escape. 511 is all nine.
+fn h_shape(dec, doc, refusal) {
+    var r = 0;
+    if (fncall1(dec, h_with_lead(doc, "{\"x\" 1,")) == refusal) { r = r + 1; }
+    if (fncall1(dec, h_with_lead(doc, "{\"x\":,")) == refusal) { r = r + 2; }
+    if (fncall1(dec, h_with_lead(doc, "{x:1,")) == refusal) { r = r + 4; }
+    if (fncall1(dec, h_nested(doc, 127)) > 0) { r = r + 8; }
+    if (fncall1(dec, h_nested(doc, 128)) == refusal) { r = r + 16; }
+    if (fncall1(dec, h_with_lead(doc, "{\"x\"::1,")) == refusal) { r = r + 32; }
+    if (fncall1(dec, h_with_lead(doc, "{\"x\":[},")) == refusal) { r = r + 64; }
+    if (fncall1(dec, h_with_lead(doc, "{\"x\":1")) == refusal
+      && fncall1(dec, h_with_lead(doc, "{\"x\":true")) == refusal) { r = r + 128; }
+    if (fncall1(dec, h_first_again(doc)) == refusal) { r = r + 256; }
+    return r;
+}
+# h_lax(dec, doc) -- which documents that are not JSON a decoder takes. 1 a comma missing
+# after a space, a string or a bracket, 2 a comma too many, 4 text after the closing brace,
+# and in an object it does not read 8 a key twice and 16 a key with no colon. 31 is all five.
+fn h_lax(dec, doc) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, doc);
+    str_builder_add_cstr(sb, "x");
+    var r = 0;
+    var c = 0;
+    if (fncall1(dec, h_with_lead(doc, "{\"x\":1 ")) > 0) { c = c + 1; }
+    if (fncall1(dec, h_with_lead(doc, "{\"x\":\"s\"")) > 0) { c = c + 1; }
+    if (fncall1(dec, h_with_lead(doc, "{\"x\":[]")) > 0) { c = c + 1; }
+    if (c == 3) { r = r + 1; }
+    if (c > 0 && c < 3) { return 0 - 1; }
+    if (fncall1(dec, h_with_lead(doc, "{\"x\":1,,")) > 0) { r = r + 2; }
+    if (fncall1(dec, str_data(str_builder_build(sb))) > 0) { r = r + 4; }
+    if (fncall1(dec, h_with_lead(doc, "{\"x\":{\"a\":1,\"a\":2},")) > 0) { r = r + 8; }
+    if (fncall1(dec, h_with_lead(doc, "{\"x\":{\"a\"1},")) > 0) { r = r + 16; }
+    return r;
+}
+# h_whole(dec, doc, refusal) -- how many of `doc`'s proper prefixes, the empty one
+# included, a decoder does not refuse; -1 when it refuses `doc` itself.
+fn h_whole(dec, doc, refusal) {
+    if (fncall1(dec, doc) <= 0) { return 0 - 1; }
+    var n = strlen(doc);
+    var cut = alloc(n + 1);
+    var bad = 0;
+    var i = 0;
+    while (i < n) {
+        memcpy(cut, doc, i);
+        store8(cut + i, 0);
+        if (fncall1(dec, cut) != refusal) { bad = bad + 1; }
+        i = i + 1;
+    }
+    return bad;
+}
+# h_pairs(dec, doc) -- how a derived type's pairs form, T_from_json, takes what
+# bayan_json_parse makes of a document: 1 its own decodes, 2 a cut one and 4 one with a
+# raw tab give 0, and 8 so does no pairs at all. 15 is all four.
+fn h_pairs(dec, doc) {
+    var r = 0;
+    if (fncall1(dec, bayan_json_parse(str_new(doc, strlen(doc)))) > 0) { r = r + 1; }
+    if (fncall1(dec, bayan_json_parse(str_new(doc, strlen(doc) - 1))) == 0) { r = r + 2; }
+    var tab = h_member(doc, 120, 9);
+    if (fncall1(dec, bayan_json_parse(str_new(tab, strlen(tab)))) == 0) { r = r + 4; }
+    if (fncall1(dec, 0) == 0) { r = r + 8; }
+    return r;
+}
+# h_zero_doc(enc) -- the document of a zero-filled struct, from its derived encoder.
+fn h_zero_doc(enc) {
+    var h = alloc(256);
+    memset(h, 0, 256);
+    var sb = str_builder_new();
+    fncall2(enc, h, sb);
+    return str_data(str_builder_build(sb));
+}
+# h_text(enc, dec, dec_pairs) -- a derived codec against all five, a refusal being 0:
+# 1 h_strings, 2 h_shape, 4 h_whole and 8 h_pairs, and 16 it takes all that h_lax lists.
+# 31 is all five.
+fn h_text(enc, dec, dec_pairs) {
+    var doc = h_zero_doc(enc);
+    var r = 0;
+    if (h_strings(dec, doc, 0) == 63) { r = r + 1; }
+    if (h_shape(dec, doc, 0) == 511) { r = r + 2; }
+    if (h_whole(dec, doc, 0) == 0) { r = r + 4; }
+    if (h_pairs(dec_pairs, doc) == 15) { r = r + 8; }
+    if (h_lax(dec, doc) == 31) { r = r + 16; }
+    return r;
+}
+test_group("a string is UTF-8 with no raw control byte (bayan 1.11.2)");
+assert_eq(h_strings(&crvoice_from_json_str, hd_voice, PRANI_ERR_INVALID_SPECIES), 63, "voice");
+assert_eq(h_strings(&crtract_from_json_str, hd_tract, PRANI_ERR_INVALID_TRACT), 63, "tract");
+assert_eq(h_strings(&preset_from_json_str, hd_preset, PRANI_ERR_INVALID_SPECIES), 63, "preset");
+assert_eq(h_strings(&sequence_call_phrase_from_json_str, hd_phrase, PRANI_ERR_INVALID_VOCALIZATION), 63, "phrase");
+test_group("a document is read whole or refused");
+# The hand-written four. These passed on 2.3.3 too: bayan's parser was this strict.
+assert_eq(h_shape(&crvoice_from_json_str, hd_voice, PRANI_ERR_INVALID_SPECIES), 511, "voice: members");
+assert_eq(h_shape(&crtract_from_json_str, hd_tract, PRANI_ERR_INVALID_TRACT), 511, "tract: members");
+assert_eq(h_shape(&preset_from_json_str, hd_preset, PRANI_ERR_INVALID_SPECIES), 511, "preset: members");
+assert_eq(h_shape(&sequence_call_phrase_from_json_str, hd_phrase, PRANI_ERR_INVALID_VOCALIZATION),
+  511, "phrase: members");
+assert_eq(h_lax(&crvoice_from_json_str, hd_voice), 0, "voice: nothing that is not JSON");
+assert_eq(h_lax(&crtract_from_json_str, hd_tract), 0, "tract: nothing that is not JSON");
+assert_eq(h_lax(&preset_from_json_str, hd_preset), 0, "preset: nothing that is not JSON");
+assert_eq(h_lax(&sequence_call_phrase_from_json_str, hd_phrase), 0, "phrase: nothing that is not JSON");
+assert_eq(h_whole(&crvoice_from_json_str, hd_voice, PRANI_ERR_INVALID_SPECIES), 0, "voice: every cut");
+assert_eq(h_whole(&crtract_from_json_str, hd_tract, PRANI_ERR_INVALID_TRACT), 0, "tract: every cut");
+assert_eq(h_whole(&preset_from_json_str, hd_preset, PRANI_ERR_INVALID_SPECIES), 0, "preset: every cut");
+assert_eq(h_whole(&sequence_call_phrase_from_json_str, hd_phrase, PRANI_ERR_INVALID_VOCALIZATION),
+  0, "phrase: every cut");
+test_group("the derived decoders: strings, members, every cut and the pairs form (cyrius 6.7.21)");
+assert_eq(h_text(&PrRng_to_json, &PrRng_from_json_str, &PrRng_from_json), 31, "PrRng");
+assert_eq(h_text(&DcBlocker_to_json, &DcBlocker_from_json_str, &DcBlocker_from_json), 31, "DcBlocker");
+assert_eq(h_text(&FatigueState_to_json, &FatigueState_from_json_str, &FatigueState_from_json), 31, "FatigueState");
+assert_eq(h_text(&FatigueModifiers_to_json, &FatigueModifiers_from_json_str, &FatigueModifiers_from_json),
+  31, "FatigueModifiers");
+assert_eq(h_text(&PrEmotion_to_json, &PrEmotion_from_json_str, &PrEmotion_from_json), 31, "PrEmotion");
+assert_eq(h_text(&PrEmotionOut_to_json, &PrEmotionOut_from_json_str, &PrEmotionOut_from_json), 31, "PrEmotionOut");
+assert_eq(h_text(&IntentModifiers_to_json, &IntentModifiers_from_json_str, &IntentModifiers_from_json),
+  31, "IntentModifiers");
+assert_eq(h_text(&SpeciesParams_to_json, &SpeciesParams_from_json_str, &SpeciesParams_from_json), 31, "SpeciesParams");
+assert_eq(h_text(&CallElement_to_json, &CallElement_from_json_str, &CallElement_from_json), 31, "CallElement");
+assert_eq(h_text(&CallBout_to_json, &CallBout_from_json_str, &CallBout_from_json), 31, "CallBout");
+var hp_frac = "{\"state\":1.5,\"inc\":7}";
+assert_eq(PrRng_state(PrRng_from_json_str(hp_frac)), 1, "a derived integer field reads 1.5 as 1");
+assert_eq(PrRng_state(PrRng_from_json(bayan_json_parse(str_new(hp_frac, strlen(hp_frac))))), 1,
+  "and so does the pairs form, which ran the digits together as 15");
+
+# What the derived decoders make of a document changed in value too, with no error either
+# way. Of the eight groups below 2.3.3 on cyrius 6.7.18 passes only the control, in either
+# format: 2, 4 and 8 altered the pairs form's answer, 16 and 32 the string form's.
+# h_first(doc, gap, val) -- `doc` with `val` for its first member's value and `gap` on both
+# sides of that member's colon.
+fn h_first(doc, gap, val) {
+    var sb = str_builder_new();
+    var e = 1;
+    while (load8(doc + e) != 58) { e = e + 1; }
+    var i = 0;
+    while (i < e) { str_builder_putc(sb, load8(doc + i)); i = i + 1; }
+    str_builder_add_cstr(sb, gap);
+    str_builder_putc(sb, 58);
+    str_builder_add_cstr(sb, gap);
+    str_builder_add_cstr(sb, val);
+    while (load8(doc + e) != 44) { e = e + 1; }   # the ',' after the value it had
+    str_builder_add_cstr(sb, doc + e);
+    return str_data(str_builder_build(sb));
+}
+# h_first_again(doc) -- `doc` with its first key a second time, before it and spelled with
+# an escape: {"\u0073tate":1,"state":0,...
+fn h_first_again(doc) {
+    var sb = str_builder_new();
+    var c = load8(doc + 2);
+    str_builder_add_cstr(sb, "{\"\\u00");
+    str_builder_putc(sb, load8("0123456789abcdef" + (c >> 4)));
+    str_builder_putc(sb, load8("0123456789abcdef" + (c & 15)));
+    var i = 3;
+    while (load8(doc + i) != 58) { str_builder_putc(sb, load8(doc + i)); i = i + 1; }
+    str_builder_add_cstr(sb, ":1,");
+    str_builder_add_cstr(sb, doc + 1);
+    return str_data(str_builder_build(sb));
+}
+# h_both(dec, dec_pairs, doc) -- the first field that both forms of a derived decoder read
+# in `doc`: -1 when both refuse it, -2 when they differ.
+fn h_both(dec, dec_pairs, doc) {
+    var a = fncall1(dec, doc);
+    var b = fncall1(dec_pairs, bayan_json_parse(str_new(doc, strlen(doc))));
+    if (a == 0 && b == 0) { return 0 - 1; }
+    if (a == 0 || b == 0) { return 0 - 2; }
+    if (load64(a) != load64(b)) { return 0 - 2; }
+    return load64(a);
+}
+# h_reads(enc, dec, dec_pairs) -- what both forms make of a first member that is 1.0's bits.
+# 1 the plain number is read. 2 in quotes, alone or after a letter, and 4 in an array or an
+# object, it is 0. 8 a fraction or an exponent after it is dropped. 16 a tab, LF or CR beside
+# its colon, and 32 a key before it that holds an escaped quote, change nothing. 64 a bracket
+# closed by the wrong kind, and a comma missing right after a number, refuse the document; a
+# comma missing after a space, a string or a bracket does not. 128 its key again, spelled
+# with an escape, refuses it. 255 is all eight.
+fn h_reads(enc, dec, dec_pairs) {
+    var z = h_zero_doc(enc);
+    var doc = h_first(z, "", "4607182418800017408");
+    var v = h_both(dec, dec_pairs, doc);
+    var r = 0;
+    if (v > 0) { r = r + 1; }
+    if (h_both(dec, dec_pairs, h_first(z, "", "\"4607182418800017408\"")) == 0
+      && h_both(dec, dec_pairs, h_first(z, "", "\"v4607182418800017408\"")) == 0) { r = r + 2; }
+    if (h_both(dec, dec_pairs, h_first(z, "", "[4607182418800017408]")) == 0
+      && h_both(dec, dec_pairs, h_first(z, "", "{\"a\":4607182418800017408}")) == 0) { r = r + 4; }
+    if (h_both(dec, dec_pairs, h_first(z, "", "4607182418800017408.5")) == v
+      && h_both(dec, dec_pairs, h_first(z, "", "4607182418800017408e2")) == v) { r = r + 8; }
+    if (h_both(dec, dec_pairs, h_first(z, "\t", "4607182418800017408")) == v
+      && h_both(dec, dec_pairs, h_first(z, "\n", "4607182418800017408")) == v
+      && h_both(dec, dec_pairs, h_first(z, "\r", "4607182418800017408")) == v) { r = r + 16; }
+    if (h_both(dec, dec_pairs, h_with_lead(doc, "{\"x\\\"\":1,")) == v) { r = r + 32; }
+    if (h_both(dec, dec_pairs, h_with_lead(doc, "{\"x\":[},")) == 0 - 1
+      && h_both(dec, dec_pairs, h_with_lead(doc, "{\"x\":1")) == 0 - 1
+      && h_both(dec, dec_pairs, h_with_lead(doc, "{\"x\":1 ")) == v
+      && h_both(dec, dec_pairs, h_with_lead(doc, "{\"x\":\"s\"")) == v
+      && h_both(dec, dec_pairs, h_with_lead(doc, "{\"x\":[]")) == v) { r = r + 64; }
+    if (h_both(dec, dec_pairs, h_first_again(doc)) == 0 - 1) { r = r + 128; }
+    return r;
+}
+test_group("the derived decoders: what a member's value reads as, in both forms (cyrius 6.7.21)");
+assert_eq(h_reads(&PrRng_to_json, &PrRng_from_json_str, &PrRng_from_json), 255, "PrRng");
+assert_eq(h_reads(&DcBlocker_to_json, &DcBlocker_from_json_str, &DcBlocker_from_json), 255, "DcBlocker");
+assert_eq(h_reads(&FatigueState_to_json, &FatigueState_from_json_str, &FatigueState_from_json), 255, "FatigueState");
+assert_eq(h_reads(&FatigueModifiers_to_json, &FatigueModifiers_from_json_str, &FatigueModifiers_from_json),
+  255, "FatigueModifiers");
+assert_eq(h_reads(&PrEmotion_to_json, &PrEmotion_from_json_str, &PrEmotion_from_json), 255, "PrEmotion");
+assert_eq(h_reads(&PrEmotionOut_to_json, &PrEmotionOut_from_json_str, &PrEmotionOut_from_json), 255, "PrEmotionOut");
+assert_eq(h_reads(&IntentModifiers_to_json, &IntentModifiers_from_json_str, &IntentModifiers_from_json),
+  255, "IntentModifiers");
+assert_eq(h_reads(&SpeciesParams_to_json, &SpeciesParams_from_json_str, &SpeciesParams_from_json),
+  255, "SpeciesParams");
+assert_eq(h_reads(&CallElement_to_json, &CallElement_from_json_str, &CallElement_from_json), 255, "CallElement");
+assert_eq(h_reads(&CallBout_to_json, &CallBout_from_json_str, &CallBout_from_json), 255, "CallBout");
+
+# h_numbers(dec, doc, refusal, keyq) -- how a hand-written decoder takes numbers. In the
+# integer field keyq (quoted, with its colon) 1 a plain 0 decodes, and 2 a -0, 4 a 2^63
+# and 8 a 1.5 are refused. In a member it does not read, 16 a 2^63 decodes, and 32 a
+# 1e400 and 64 an 05 refuse the document. 127 is all seven.
+fn h_numbers(dec, doc, refusal, keyq) {
+    var r = 0;
+    if (fncall1(dec, t_json_set(doc, keyq, "0")) > 0) { r = r + 1; }
+    if (fncall1(dec, t_json_set(doc, keyq, "-0")) == refusal) { r = r + 2; }
+    if (fncall1(dec, t_json_set(doc, keyq, "9223372036854775808")) == refusal) { r = r + 4; }
+    if (fncall1(dec, t_json_set(doc, keyq, "1.5")) == refusal) { r = r + 8; }
+    if (fncall1(dec, h_with_lead(doc, "{\"x\":9223372036854775808,")) > 0) { r = r + 16; }
+    if (fncall1(dec, h_with_lead(doc, "{\"x\":1e400,")) == refusal) { r = r + 32; }
+    if (fncall1(dec, h_with_lead(doc, "{\"x\":05,")) == refusal) { r = r + 64; }
+    return r;
+}
+test_group("the hand-written decoders: which numbers they take (bayan 1.11.2)");
+assert_eq(h_numbers(&crvoice_from_json_str, hd_voice, PRANI_ERR_INVALID_SPECIES, "\"species\":"), 127, "voice");
+assert_eq(h_numbers(&crtract_from_json_str, hd_tract, PRANI_ERR_INVALID_TRACT, "\"phase\":"), 127, "tract");
+assert_eq(h_numbers(&preset_from_json_str, hd_preset, PRANI_ERR_INVALID_SPECIES, "\"f0_offset\":"), 127, "preset");
+assert_eq(h_numbers(&sequence_call_phrase_from_json_str, hd_phrase, PRANI_ERR_INVALID_VOCALIZATION, "\"intent\":"),
+  127, "phrase");
+
 # ================================================================
 # F13 (2.0.6) -- an out-of-range SPECIES tag rendered audio as success.
 #
@@ -546,8 +855,11 @@ assert_eq(vec_len(crvoice_vocalize(crvoice_new(PRANI_SP_WOLF), PRANI_VOC_HOWL, H
 # i64::MIN, which `num_samples < 0` caught by accident, to i64::MAX, which it
 # does not. On 2.0.13's source rebuilt against 6.6.20 the first assertion here is
 # not a failure: it is "vec: capacity overflow" and exit 1, from a public entry
-# point. Each boundary below was mutation-checked: a floor-only guard, a
-# finite-only guard and a 2^63 ceiling each abort inside this group.
+# point. Through 2.3.3 a floor-only guard, a finite-only guard and a 2^63 ceiling
+# each aborted inside this group. Since 2.4.0 the vec refuses such a count too, with
+# the same code, when its room is taken: after the tract is built and a block is
+# rendered. So the group also holds what a refusal costs, which is what tells a count
+# ranged first from one that was not.
 # ================================================================
 test_group("an overflowing sample count is refused on every synthesis path");
 # Through 2.3.1 these were 1e300 and 1e308 in f64, and both f32::MAX in f32. 1e300 s
@@ -576,6 +888,13 @@ assert_eq(crvoice_vocalize(h_wolf, PRANI_VOC_HOWL, H_2P54, PR_ONE), PRANI_ERR_IN
   "2^54 samples: fits i64, past the ceiling stream_new already enforced");
 assert_eq(crvoice_vocalize_with_intent(h_wolf, PRANI_VOC_HOWL, PRANI_INTENT_MATING, H_SR, H_X2_OVF),
   PRANI_ERR_INVALID_VOCALIZATION, "the intent's duration_scale is what overflows");
+var h_m0 = alloc_used();
+crvoice_vocalize(h_wolf, PRANI_VOC_HOWL, H_SR, H_PROD_OVF);
+crvoice_vocalize(h_wolf, PRANI_VOC_HOWL, H_PROD_OVF, PR_ONE);
+crvoice_vocalize(h_wolf, PRANI_VOC_HOWL, H_1E19, PR_ONE);
+crvoice_vocalize(h_wolf, PRANI_VOC_HOWL, H_2P54, PR_ONE);
+assert_eq(alloc_used() - h_m0, 4 * sizeof(IntentModifiers),
+  "each is refused before a tract is built: the call's intent modifiers are all it keeps");
 # One voice per apparatus, plus the purr branch that returns before the block loop.
 assert_eq(crvoice_vocalize(crvoice_new(PRANI_SP_CAT), PRANI_VOC_PURR, H_SR, H_PROD_OVF),
   PRANI_ERR_INVALID_VOCALIZATION, "the cat purr path");
@@ -600,12 +919,13 @@ assert_eq(vec_len(crvoice_vocalize(h_wolf, PRANI_VOC_HOWL, H_SR, 0)), 0,
   "control: duration 0 is still an empty buffer, not an error");
 
 # ================================================================
-# A vec cannot grow past VEC_CAP_MAX: the push is "vec: capacity overflow" and a
-# process exit no caller can intercept. 3e9 s at 44100 Hz rendered for minutes and
-# then died that way, on 2.0.13 and on the first 2.0.14 fix alike. The refusal has
-# to come before the render, so every assertion here returns at once. A render of
-# exactly VEC_CAP_MAX samples was run by hand and returned all of them, all finite;
-# it takes minutes and 4 GiB, so it is not an assertion here.
+# One vec holds at most VEC_CAP_MAX samples. Until cyrius 6.7.21 the push past that was
+# "vec: capacity overflow" and a process exit no caller can intercept: 3e9 s at 44100 Hz
+# rendered for minutes and then died that way, on 2.0.13 and on the first 2.0.14 fix
+# alike. Now it is refused, and the refusal still has to come before the render, so
+# every assertion here returns at once. A howl of exactly VEC_CAP_MAX samples (8192 s at
+# 32768 Hz), run by hand on 2.4.0's f64 build, returned all of them, all finite. It took
+# four minutes and 2 GiB, so it is not an assertion here.
 # ================================================================
 test_group("a request past one vec's limit is refused before any rendering");
 #ifdef PRANI_F32
@@ -622,8 +942,14 @@ assert_eq(crvoice_vocalize(h_wolf, PRANI_VOC_HOWL, h_over, PR_ONE), PRANI_ERR_IN
 assert_eq(crvoice_vocalize_with_intent(h_wolf, PRANI_VOC_HOWL, PRANI_INTENT_MATING,
     pr_from(134217728 + t_per(1, 16)), PR_ONE), PRANI_ERR_INVALID_VOCALIZATION,   # f32: 2^27 + 16
   "2^27 + 1 samples, which only Mating's x2 takes past the limit");
-assert_eq(crvoice_vocalize(crvoice_new(PRANI_SP_CAT), PRANI_VOC_PURR, H_SR, H_3E9),
+var h_cat = crvoice_new(PRANI_SP_CAT);
+assert_eq(crvoice_vocalize(h_cat, PRANI_VOC_PURR, H_SR, H_3E9),
   PRANI_ERR_INVALID_VOCALIZATION, "the cat purr path");
+h_m0 = alloc_used();
+crvoice_vocalize(h_wolf, PRANI_VOC_HOWL, H_SR, H_3E9);
+crvoice_vocalize(h_wolf, PRANI_VOC_HOWL, h_over, PR_ONE);
+crvoice_vocalize(h_cat, PRANI_VOC_PURR, H_SR, H_3E9);
+assert_eq(alloc_used() - h_m0, 3 * sizeof(IntentModifiers), "and nothing was built for any of them");
 # A stream is NOT one buffer, so the same request is legal there. This is what a
 # caller with a very long render is pointed at, so it has to keep working.
 var h_long = stream_new(h_wolf, PRANI_VOC_HOWL, PRANI_INTENT_SOCIAL, H_SR, H_3E9);
@@ -825,7 +1151,7 @@ assert_eq(crtract_from_json_str(t_json_set(ck_doc, "\"clock\":", "-1")), PRANI_E
 assert_eq(crtract_from_json_str(t_json_set(ck_doc, "\"clock\":", "\"x\"")), PRANI_ERR_INVALID_TRACT,
   "a clock that is not an integer is refused");
 
-test_group("2.2.1 A3/A4 -- a preset's own JSON always reads back");
+test_group("2.2.1 A3/A4 -- a preset's own JSON reads back");
 var pj_q = preset_make("Big \"Bad\" Wolf", PRANI_SP_WOLF, PR_ONE, 0, 0);
 var pj_sb = str_builder_new();
 preset_to_json(pj_q, pj_sb);
@@ -1110,4 +1436,4 @@ assert_eq(prani_is_err(crvoice_from_json_str(str_data(str_builder_build(bb_sb)))
   "control: the ceiling voice reads back in its own build");
 
 var rc = assert_summary();
-syscall(60, rc);
+syscall(SYS_EXIT, rc);

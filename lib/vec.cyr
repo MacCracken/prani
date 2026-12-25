@@ -22,6 +22,19 @@ include "lib/alloc.cyr"
 # `vec_as_slice(dst, v)` (lib/slice.cyr) to copy the slice-
 # prefix into a stack slot — useful for snapshotting v's
 # current view before a possible vec_push reallocation.
+# ⚠ The snapshot's `data` dies at the next growth when the vec
+# grows through an Allocator that frees (fl_allocator(),
+# poison_allocator(), a custom one): the outgrown buffer goes
+# back to it (CHANGELOG [6.7.21]).
+#
+# GROWTH (6.7.21). A full vec doubles (16 from no buffer, held at
+# VEC_CAP_MAX). Through the bump allocator (default_alloc(),
+# bump_allocator()) it grows by realloc_via, which extends the
+# heap's top block where it stands; through any other Allocator
+# by alloc_via + copy + free_via of the outgrown buffer, so every
+# buffer a vec holds must come from the Allocator it grows
+# through (vec_new_a / vec_with_capacity_a / vec_from_buf_a and
+# vec_push_a / vec_reserve_a with ONE Allocator).
 #
 # >>> include "lib/alloc.cyr"
 # >>> include "lib/vec.cyr"
@@ -33,14 +46,16 @@ include "lib/alloc.cyr"
 # v5.8.35 — Allocator-as-first-arg variant of vec_new.
 # Allocates the 24-byte vec header + 16-slot data buffer through
 # the supplied Allocator. Returns 0 if either allocation fails
-# (caller must check). Pair with `vec_push_a(a, v, val)` to keep
-# the same allocator threaded through grows.
+# (caller must check); a refused buffer gives the header back to
+# `a` — the caller gets no pointer to free it by (CHANGELOG
+# [6.7.21]). Pair with `vec_push_a(a, v, val)` to keep the same
+# allocator threaded through grows.
 fn vec_new_a(a): i64 {
     var v = alloc_via(a, 24);
     if (v == 0) { return 0; }
     var cap = 16;
     var data = alloc_via(a, cap * 8);
-    if (data == 0) { return 0; }
+    if (data == 0) { free_via(a, v); return 0; }
     store64(v, data);
     store64(v + 8, 0);
     store64(v + 16, cap);
@@ -93,7 +108,7 @@ fn _vec_abort(msg, n): i64 {
     return 0;
 }
 
-# Get element at index, abort if out of bounds
+# Get element at index, abort if out of bounds (library code that must not abort: vec_try_get)
 fn vec_get(v, idx): i64 {
     if (idx < 0) { _vec_abort("vec: index < 0\n", 15); }
     if (idx >= load64(v + 8)) { _vec_abort("vec: index out of bounds\n", 25); }
@@ -101,7 +116,7 @@ fn vec_get(v, idx): i64 {
     return load64(data + idx * 8);
 }
 
-# Set element at index, abort if out of bounds
+# Set element at index, abort if out of bounds (library code that must not abort: vec_try_set)
 fn vec_set(v, idx, val): i64 {
     if (idx < 0) { _vec_abort("vec: index < 0\n", 15); }
     if (idx >= load64(v + 8)) { _vec_abort("vec: index out of bounds\n", 25); }
@@ -110,48 +125,178 @@ fn vec_set(v, idx, val): i64 {
     return 0;
 }
 
-# Maximum vec capacity (2^28 = 268M elements, 2GB data)
+# The checked forms, for library code whose rule is that nothing aborts: vec_get / vec_set keep
+# their abort for programs. CHANGELOG [6.7.21]
+
+# Read element `idx` into the word at `out`: 1, or 0 with `out` untouched when idx is outside
+# [0, len).
+fn vec_try_get(v, idx, out): i64 {
+    if (idx < 0) { return 0; }
+    if (idx >= load64(v + 8)) { return 0; }
+    store64(out, load64(load64(v) + idx * 8));
+    return 1;
+}
+
+# Write `val` at element `idx`: 1, or 0 with the vec untouched when idx is outside [0, len).
+fn vec_try_set(v, idx, val): i64 {
+    if (idx < 0) { return 0; }
+    if (idx >= load64(v + 8)) { return 0; }
+    store64(load64(v) + idx * 8, val);
+    return 1;
+}
+
+# Maximum vec capacity (2^28 = 268M elements, 2GB data). A vec never grows past it: the push one
+# element past it is refused (vec_push_a: -1; vec_push: exit 1, "vec: capacity overflow").
 var VEC_CAP_MAX = 0x10000000;
 
-# v5.8.35 — Allocator-as-first-arg variant of vec_push. Routes the
-# 2x grow allocation through `a`. Returns 0 on success, -1 on
-# grow OOM (the back-compat `vec_push` aborts the process instead;
-# new code should prefer this variant + the OOM-handling pattern).
-# Mixing allocators across pushes on the same vec is permitted but
-# scatters allocations — for arena-scoped vecs, use the same arena
-# Allocator across all pushes.
+# The capacity a full vec of capacity `cap` grows to: twice it (16 from no buffer), held at
+# VEC_CAP_MAX; 0 when it is already there. CHANGELOG [6.7.21]
+fn _vec_next_cap(cap): i64 {
+    if (cap >= VEC_CAP_MAX) { return 0; }
+    var nc = cap * 2;
+    if (cap == 0) { nc = 16; }
+    if (nc > VEC_CAP_MAX) { nc = VEC_CAP_MAX; }
+    return nc;
+}
+
+# Move v's elements into a buffer of `nc` slots through `a`: 0, or -1 with v unchanged when the
+# allocation is refused. The bump allocator's realloc (default_alloc(), bump_allocator()) grows
+# the heap's top block where it stands and otherwise copies, leaving the old block to the heap as
+# it leaves every block. Any other Allocator gets alloc_via + copy + free_via of the outgrown
+# buffer, so a custom one sees exactly the requests it always saw plus the frees; both are
+# skipped when alloc_via hands back the buffer the vec already holds (an Allocator adopting a
+# caller's buffer). A vec used to keep every buffer it outgrew: 2x its live heap on the default
+# allocator, every one leaked through a freeing Allocator. CHANGELOG [6.7.21]
+fn _vec_grow_a(a, v, nc): i64 {
+    var old = load64(v);
+    var nd = 0;
+    if (load64(a + 8) == &_bump_realloc) {
+        nd = realloc_via(a, old, load64(v + 16) * 8, nc * 8);
+        if (nd == 0) { return 0 - 1; }
+    } else {
+        nd = alloc_via(a, nc * 8);
+        if (nd == 0) { return 0 - 1; }
+        if (nd != old) { _vec_move_out(a, v, nd); }
+    }
+    store64(v, nd);
+    store64(v + 16, nc);
+    return 0;
+}
+
+# Copy v's elements to `nd` and give the buffer they leave back to `a` (none: no free).
+fn _vec_move_out(a, v, nd): i64 {
+    var old = load64(v);
+    var len = load64(v + 8);
+    for (var ci = 0; ci < len; ci = ci + 1) {
+        store64(nd + ci * 8, load64(old + ci * 8));
+    }
+    if (old != 0) { free_via(a, old); }
+    return 0;
+}
+
+# v5.8.35 — Allocator-as-first-arg variant of vec_push. A full vec
+# grows through `a` (see GROWTH at the top: the outgrown buffer goes
+# back to an Allocator that frees). Returns 0, or -1 with the vec
+# unchanged when the growth is refused: `a` refused the buffer, or
+# the vec already holds VEC_CAP_MAX elements (6.7.21's a6; it
+# aborted there). The back-compat `vec_push` aborts the process on
+# either. Every buffer of the vec must come from `a` when `a` frees.
 fn vec_push_a(a, v, val): i64 {
     var len = load64(v + 8);
-    var cap = load64(v + 16);
-    if (len >= cap) {
-        var old_data = load64(v);
-        var new_cap = cap * 2;
-        if (new_cap > VEC_CAP_MAX) {
-            _vec_abort("vec: capacity overflow\n", 23);
-        }
-        var new_data = alloc_via(a, new_cap * 8);
-        if (new_data == 0) { return 0 - 1; }
-        for (var ci = 0; ci < len; ci = ci + 1) {
-            store64(new_data + ci * 8, load64(old_data + ci * 8));
-        }
-        store64(v, new_data);
-        store64(v + 16, new_cap);
+    if (len >= load64(v + 16)) {
+        var nc = _vec_next_cap(load64(v + 16));
+        if (nc == 0) { return 0 - 1; }
+        if (_vec_grow_a(a, v, nc) < 0) { return 0 - 1; }
     }
-    var data = load64(v);
-    store64(data + len * 8, val);
+    store64(load64(v) + len * 8, val);
     store64(v + 8, len + 1);
     return 0;
 }
 
 # Append a value to the end, growing if needed. v5.8.35 wrapper —
-# delegates to vec_push_a with default_alloc(). Aborts on grow
-# OOM (matching pre-v5.8.35 behavior). New code should prefer
+# delegates to vec_push_a with default_alloc(). Aborts on a refused
+# growth: "vec: capacity overflow" past VEC_CAP_MAX, else "vec: alloc
+# failed" (matching pre-v5.8.35 behavior). New code should prefer
 # vec_push_a for graceful OOM handling.
 fn vec_push(v, val): i64 {
     var rc = vec_push_a(default_alloc(), v, val);
     if (rc < 0) {
+        if (load64(v + 16) >= VEC_CAP_MAX) { _vec_abort("vec: capacity overflow\n", 23); }
         _vec_abort("vec: alloc failed\n", 18);
     }
+    return 0;
+}
+
+# Make room for `n` more elements through `a`, to exactly len + n slots when the vec has fewer:
+# 0, or -1 with the vec unchanged when n < 0, len + n passes VEC_CAP_MAX or wraps past the i64
+# range, or `a` refuses the buffer. Grows by the vec_push_a rule (the outgrown buffer back to a
+# freeing `a`); pushes then double from the capacity it set. CHANGELOG [6.7.21]
+fn vec_reserve_a(a, v, n): i64 {
+    if (n < 0) { return 0 - 1; }
+    var want = load64(v + 8) + n;
+    if (want < 0) { return 0 - 1; }   # len + n wrapped past the i64 range: no vec holds it
+    if (want <= load64(v + 16)) { return 0; }
+    if (want > VEC_CAP_MAX) { return 0 - 1; }
+    return _vec_grow_a(a, v, want);
+}
+
+# A vec whose first buffer holds `n` elements (any n; 0 makes no buffer, and the first push
+# makes 16), header and buffer through `a`: the vec, or 0 when n < 0, n > VEC_CAP_MAX, or `a`
+# refuses either block — a refused buffer gives the header back to `a`. CHANGELOG [6.7.21]
+fn vec_with_capacity_a(a, n): i64 {
+    if (n < 0) { return 0; }
+    if (n > VEC_CAP_MAX) { return 0; }
+    var v = alloc_via(a, 24);
+    if (v == 0) { return 0; }
+    var data = 0;
+    if (n > 0) {
+        data = alloc_via(a, n * 8);
+        if (data == 0) { free_via(a, v); return 0; }
+    }
+    store64(v, data);
+    store64(v + 8, 0);
+    store64(v + 16, n);
+    return v;
+}
+
+# vec_with_capacity_a through default_alloc(): a vec whose first buffer holds `n` elements, or 0.
+fn vec_with_capacity(n): i64 {
+    return vec_with_capacity_a(default_alloc(), n);
+}
+
+# A vec over the caller's buffer: `buf` holding `cap` element slots, the first `len` its
+# elements, with no copy; the header through `a`. The vec owns `buf` from then on: growth leaves
+# it by the vec_push_a rule (back to `a` when `a` frees) and vec_free_a frees it, so it must come
+# from `a` when `a` frees. Returns the vec, or 0 when len < 0, cap < len, cap > VEC_CAP_MAX, buf
+# is 0 with cap > 0, or `a` refuses the header. CHANGELOG [6.7.21]
+fn vec_from_buf_a(a, buf, len, cap): i64 {
+    if (len < 0) { return 0; }
+    if (cap < len) { return 0; }
+    if (cap > VEC_CAP_MAX) { return 0; }
+    if (buf == 0) {
+        if (cap > 0) { return 0; }
+    }
+    var v = alloc_via(a, 24);
+    if (v == 0) { return 0; }
+    store64(v, buf);
+    store64(v + 8, len);
+    store64(v + 16, cap);
+    return v;
+}
+
+# vec_from_buf_a through default_alloc() (the bump: growth copies out of `buf`, or extends it
+# where it stands when it is the heap's top block): the vec, or 0.
+fn vec_from_buf(buf, len, cap): i64 {
+    return vec_from_buf_a(default_alloc(), buf, len, cap);
+}
+
+# Give the vec's buffer and then its header back to `a`, the Allocator they came from (a no-op
+# for the bump and arena Allocators, whose memory comes back at their reset); `v` is dead after
+# it. 0 for v == 0. Returns 0. CHANGELOG [6.7.21]
+fn vec_free_a(a, v): i64 {
+    if (v == 0) { return 0; }
+    if (load64(v) != 0) { free_via(a, load64(v)); }
+    free_via(a, v);
     return 0;
 }
 
@@ -371,14 +516,28 @@ fn vec_sort_by(v, cmp): i64 {
 # `cmp`, partitioning the vector in place around it (Hoare quickselect,
 # median-of-3). O(n) expected — the reason percentiles never needed a full sort.
 # Aborts on an out-of-range k, matching vec_get/vec_set rather than returning an
-# in-band sentinel that a valid element could equal.
+# in-band sentinel that a valid element could equal (library code: vec_try_select_nth).
 fn vec_select_nth(v, k, cmp): i64 {
     var len = load64(v + 8);
     if (k < 0) { _vec_abort("vec: select_nth k < 0\n", 22); }
     if (k >= len) { _vec_abort("vec: select_nth out of bounds\n", 30); }
+    return _vec_select(v, k, cmp);
+}
+
+# vec_select_nth's checked form: the element into the word at `out` and 1, or 0 with the vec and
+# `out` untouched when k is outside [0, len). CHANGELOG [6.7.21]
+fn vec_try_select_nth(v, k, cmp, out): i64 {
+    if (k < 0) { return 0; }
+    if (k >= load64(v + 8)) { return 0; }
+    store64(out, _vec_select(v, k, cmp));
+    return 1;
+}
+
+# The quickselect behind both: k is in range.
+fn _vec_select(v, k, cmp): i64 {
     var data = load64(v);
     var l = 0;
-    var h = len - 1;
+    var h = load64(v + 8) - 1;
     while (l < h) {
         var p = _vec_hoare(data, l, h, cmp);
         if (k <= p) { h = p; } else { l = p + 1; }

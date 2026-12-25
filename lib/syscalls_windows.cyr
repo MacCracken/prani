@@ -52,11 +52,13 @@ enum SysNr {
     # v6.6.5 — same "constant exists so cross-platform source COMPILES" contract as
     # SYS_IOCTL above, and safe for the same reason: since v6.5.25 an unrouted literal
     # syscall number returns -38/-ENOSYS instead of emitting a raw `0F 05` that traps as
-    # STATUS_ILLEGAL_INSTRUCTION. NOT rerouted: Windows has no sendmsg/sendto (ws2_32's
-    # WSASendMsg is a different contract and takes an OVERLAPPED) and no memfd (a named
-    # section object is a different object model); the stub wrappers below decline explicitly
-    # rather than issuing them. truncate/ftruncate are REAL since 6.6.9, built on SetEndOfFile
-    # (0xF03F) + a seek — the numbers themselves stay unrouted, use the wrappers.
+    # STATUS_ILLEGAL_INSTRUCTION. NOT rerouted: Windows has no sendmsg (ws2_32's WSASendMsg is
+    # a different contract and takes an OVERLAPPED) and no memfd (a named section object is a
+    # different object model), and the raw sendto is Linux-shaped like the socket wrappers
+    # (lib/net.cyr's sock_sendto is the datagram verb, over ws2_32's sendto — 6.7.21); the stub
+    # wrappers below decline explicitly rather than issuing them. truncate/ftruncate are REAL
+    # since 6.6.9, built on SetEndOfFile (0xF03F) + a seek — the numbers themselves stay
+    # unrouted, use the wrappers.
     # ⚠ SYS_NANOSLEEP is the exception — the PE backend HAS rerouted 35 to kernel32 Sleep
     # since v6.1.17 (ENANOSLEEP_PE), so sys_nanosleep issues it for real.
     SYS_SENDTO = 44;
@@ -193,6 +195,12 @@ enum OFlags {
 # Thin wrappers around `syscall(N, ...)`. Parse-time rerouting in
 # src/backend/pe/emit.cyr picks up each SYS_* and emits the Win32
 # equivalent through the IAT.
+# ⚠ Each wrapper declares the return type its Linux / macOS / agnos twin declares (`: i64`).
+# Until 6.7.19 eleven here (sys_read / write / open / close / lseek / exit / exit_group / chdir /
+# fchownat / mmap / munmap) declared none, and an untyped result is not i64-typed, so
+# `println(sys_write(1, "ab\n", 3))` dispatched to println(cstring) and read the count as an
+# address: a crash here and a number on Linux. target_peer_return_types_agree.sh holds every
+# lib/ peer to it. CHANGELOG [6.7.19]
 
 # Write `count` bytes from `buf` to descriptor `fd`. Rerouted to
 # kernel32!WriteFile via the PE IAT at emit time (v5.4.7 reroute).
@@ -202,7 +210,7 @@ enum OFlags {
 # (the Win32 code mapped by the reroute: -9 a bad handle, -32 a closed
 # pipe, -28 a full disk, -13 no write access; -1 for a code with no
 # POSIX peer). Until 6.7.14 a failed write answered 0. CHANGELOG [6.7.14]
-fn sys_write(fd, buf, count) {
+fn sys_write(fd, buf, count): i64 {
     return syscall(SYS_WRITE, fd, buf, count);
 }
 
@@ -213,7 +221,7 @@ fn sys_write(fd, buf, count) {
 # negative errno when ReadFile fails (-9 a bad handle, -13 no read
 # access, ...; -1 for a code with no POSIX peer). Until 6.7.14 a failed
 # read answered 0, end of file. CHANGELOG [6.7.14]
-fn sys_read(fd, buf, count) {
+fn sys_read(fd, buf, count): i64 {
     return syscall(SYS_READ, fd, buf, count);
 }
 
@@ -226,7 +234,9 @@ fn sys_read(fd, buf, count) {
 # by the reroute since 6.7.14 (-2 not found, -13 access denied — a plain
 # read-only open of a directory too; -21 for one under write access,
 # O_CREAT or O_TRUNC, as Linux, since 6.7.16's D95 —, -17 exists for
-# O_CREAT|O_EXCL (a directory too), -22, -36 ...;
+# O_CREAT|O_EXCL (a directory too), -22, -36 ..., -40 (-ELOOP) for a
+# symlink loop on the path or a chain past 63 links
+# (ERROR_CANT_RESOLVE_FILENAME; -1 until 6.7.20's a15);
 # -1 for a Win32 code with no POSIX peer and for a path that cannot be
 # widened; until 6.7.14 every failure was -1),
 # -40 (-ELOOP) for O_NOFOLLOW on a symlink or junction (to a file or a
@@ -234,7 +244,17 @@ fn sys_read(fd, buf, count) {
 # O_NOFOLLOW with write access / O_CREAT / O_TRUNC on a real directory
 # (O_DIRECTORY|O_NOFOLLOW on a link is -ENOTDIR, as on Linux and Darwin).
 # See the OFlags note. CHANGELOG [6.6.9]
-fn sys_open(path, flags, mode) {
+# A NULL path answers -14 (-EFAULT), as the Linux kernel answers it, here and in sys_mkdir,
+# sys_unlink, sys_rmdir, sys_rename and sys_symlink (sys_truncate opens through this): the routes
+# read the path, so a null one answered -1 ("cannot be widened") and sys_symlink, which reads its
+# target before the route, faulted on it — a cx guest's symlink(NULL, …) brought down a Windows
+# host's cxvm. CHANGELOG [6.7.20]
+# An empty path answers -2 (-ENOENT), as Linux's getname answers it, here and in sys_mkdir,
+# sys_unlink, sys_rmdir, sys_rename and sys_symlink (and lib/io.cyr's xunlink / xrmdir): the routes
+# cannot widen it (GetFullPathNameW refuses it) and answered -1. CHANGELOG [6.7.20]
+fn sys_open(path, flags, mode): i64 {
+    if (path == 0) { return 0 - 14; }
+    if (load8(path) == 0) { return 0 - 2; }
     # Neither O_NOFOLLOW nor O_DIRECTORY; or O_CREAT|O_EXCL, whose CREATE_NEW never follows.
     if ((flags & 196608) == 0) { return _win_open_eacces(path, flags, syscall(SYS_OPEN, path, flags, mode)); }
     if ((flags & 192) == 192) { return _win_open_eacces(path, flags, syscall(SYS_OPEN, path, flags, mode)); }
@@ -286,6 +306,13 @@ fn _win_unlink_eacces(path, r): i64 {
 # is not is -21 (EISDIR), D95's shape; a real permission refusal stays -13, and so does a directory
 # onto a directory (Windows cannot replace one; Linux answers 0 or -39). Shared by sys_rename and
 # lib/io.cyr's file_rename. CHANGELOG [6.7.17]
+# A FILE ONTO A FILE ANOTHER HANDLE HOLDS OPEN replaces it, as on Linux (6.7.21's a12): MoveFileExW
+# refuses that ERROR_ACCESS_DENIED (-13) even when the holder shares delete access, so a -13 with
+# neither name a directory is retried once by handle with POSIX semantics (0xF051, ERENAMEH_PE:
+# FileRenameInfoEx, REPLACE_IF_EXISTS | POSIX_SEMANTICS); its 0 is the answer, any failure keeps
+# MoveFileExW's -13. Windows 10 1709+ on NTFS replaces it (the held handle keeps reading the old
+# bytes); a target held without share-delete, an older Windows, FAT / exFAT / SMB and wine stay -13.
+# CHANGELOG [6.7.21]
 fn _win_rename(oldpath, newpath): i64 {
     if (_win_is_dir(oldpath) == 1) {
         var at = syscall(61465, newpath);       # GetFileAttributesW (narrow)
@@ -295,7 +322,11 @@ fn _win_rename(oldpath, newpath): i64 {
     }
     var r = syscall(61492, oldpath, newpath);   # MoveFileExW (REPLACE_EXISTING | WRITE_THROUGH)
     if (r != 0 - 13) { return r; }
-    if (_win_is_dir(newpath) == 0) { return r; }
+    if (_win_is_dir(newpath) == 0) {
+        if (_win_is_dir(oldpath) == 1) { return r; }
+        if (syscall(61521, oldpath, newpath) == 0) { return 0; }   # 0xF051: rename by handle, POSIX
+        return r;
+    }
     if (_win_is_dir(oldpath) == 1) { return r; }
     return 0 - 21;
 }
@@ -454,7 +485,7 @@ fn _win_truncate_verified(h, path): i64 {
 # the read / write / seek / fsync / ftruncate reroutes: the NT kernel
 # ignores a handle value's two low bits, so until 6.7.16
 # `sys_close(h + 3)` closed the open `h` and answered 0. CHANGELOG [6.7.16]
-fn sys_close(fd) {
+fn sys_close(fd): i64 {
     return syscall(SYS_CLOSE, fd);
 }
 
@@ -473,6 +504,27 @@ fn _win_fd_aliases(fd): i64 {
     return 0;
 }
 
+# The most ONE Winsock send asks for: 16 MiB (`n`, or 16 MiB when `n` is larger). Every socket
+# send here takes it (lib/net.cyr's _net_os_send, lib/async_win.cyr's relay and WSASend,
+# lib/tls_native_conn.cyr's _tn_os_write); a short count is legal and the looping callers
+# (sock_send_all, the TLS writer, async_relay_once) send the rest. async_relay_once bounds its READ
+# by it too, so one relay is one send on a socket with room.
+# ⛔ WHY. Windows takes a non-blocking or an overlapped send WHOLE: it copies the request into
+# nonpaged pool, charged to the system commit, and answers its full length — or, when the commit
+# cannot cover it, refuses it with WSAENOBUFS (10055), which a caller reads as a hard error, not
+# as a full socket. Measured on cass (8 GB): one 1 GiB send moved Pool Nonpaged 216 -> 1,242 MB
+# and Committed Bytes up 1 GiB; the largest send taken was ~2 GiB on an idle box and under 1 GiB
+# with 1.5 GiB more commit held, so 6.7.19's 1 GiB cap failed 10055 on a busy box. Each accepted
+# call holds its size until the peer drains it (two calls before would-block on a non-blocking
+# socket), so 16 MiB holds at most ~32 MiB per socket; loopback throughput measured flat from
+# 1 MiB to 256 MiB a call. A recv's length is no such demand (a 1 GiB recv, pending or with
+# bytes waiting, was never refused under the same load), so the recv paths keep 1 GiB.
+# CHANGELOG [6.7.20]
+fn _win_send_chunk(n): i64 {
+    if (n > 16777216) { return 16777216; }
+    return n;
+}
+
 # Seek within `fd`. `whence`: 0=SEEK_SET, 1=SEEK_CUR, 2=SEEK_END.
 # Rerouted to kernel32!SetFilePointerEx (the 64-bit-capable form).
 # Returns the new offset, or a negative errno when the seek fails: -22
@@ -487,13 +539,13 @@ fn _win_fd_aliases(fd): i64 {
 # piped stdin; NUL still seeks, as /dev/null does. Until 6.7.16 real
 # Windows answered the asked offset (the stream did not move) and wine -1.
 # CHANGELOG [6.7.16]
-fn sys_lseek(fd, offset, whence) {
+fn sys_lseek(fd, offset, whence): i64 {
     return syscall(SYS_LSEEK, fd, offset, whence);
 }
 
 # Terminate the process with exit code `code`. Rerouted to
 # kernel32!ExitProcess (v5.4.4 reroute). Never returns.
-fn sys_exit(code) {
+fn sys_exit(code): i64 {
     syscall(SYS_EXIT, code);
     return 0;   # unreachable
 }
@@ -504,7 +556,7 @@ fn sys_exit(code) {
 # can call one name on every target. Do NOT issue SYS_EXIT_GROUP here — 231
 # has no PE reroute and would emit a raw `0F 05` (illegal instruction).
 # CHANGELOG [6.5.6]
-fn sys_exit_group(code) {
+fn sys_exit_group(code): i64 {
     syscall(SYS_EXIT, code);
     return 0;   # unreachable
 }
@@ -513,13 +565,34 @@ fn sys_exit_group(code) {
 #
 # There is no SetCurrentDirectoryW reroute, and inventing one is a COMPILER
 # change (a new 0xF0xx pseudo-syscall + a PE emitter arm), not a stdlib one.
-# Returns -1, the same honest degrade xstat and xrmdir already make on PE.
-# Wire the reroute when a consumer actually needs it. CHANGELOG [6.5.7]
-fn sys_chdir(path) { return 0 - 1; }
+# Declines with -ENOSYS (-38), as every PE wrapper with no route does: -1 read as
+# EPERM, "not permitted", for a call that does not exist here (6.7.20's D17).
+# Wire the reroute when a consumer actually needs it. CHANGELOG [6.7.20]
+fn sys_chdir(path): i64 { return 0 - 38; }
 
-# fchownat — no Windows equivalent (no POSIX uid/gid model). Returns -1, the same
-# honest degrade xstat/xrmdir make on PE. CHANGELOG [6.5.7]
-fn sys_fchownat(dirfd, path, uid, gid, flags) { return 0 - 1; }
+# fchdir — NOT WIRED on Windows, for sys_chdir's reason (no SetCurrentDirectoryW reroute).
+# Declines with -ENOSYS (-38). CHANGELOG [6.7.20]
+fn sys_fchdir(fd): i64 { return 0 - 38; }
+
+# symlinkat — no Windows equivalent: a descriptor here names no directory to resolve a path against.
+# sys_symlink makes a link by path. Declines with -ENOSYS (-38). CHANGELOG [6.7.22]
+fn sys_symlinkat(target, dirfd, linkpath): i64 { return 0 - 38; }
+
+# readlinkat — declines with -ENOSYS (-38), writing nothing: lib/io.cyr's xreadlink has the same
+# answer here (no route reads a reparse point). CHANGELOG [6.7.22]
+fn sys_readlinkat(dirfd, path, buf, bufsize): i64 { return 0 - 38; }
+
+# getcwd — NOT WIRED on Windows, for sys_chdir's reason (no GetCurrentDirectoryW reroute).
+# Declines with -ENOSYS (-38), writing nothing. CHANGELOG [6.7.22]
+fn sys_getcwd(buf, size): i64 { return 0 - 38; }
+
+# fchmodat2 — no Windows equivalent (no POSIX mode bits). Declines with -ENOSYS (-38).
+# CHANGELOG [6.7.22]
+fn sys_fchmodat2(dirfd, path, mode, flags): i64 { return 0 - 38; }
+
+# fchownat — no Windows equivalent (no POSIX uid/gid model). Declines with -ENOSYS (-38), as
+# sys_chdir does (6.7.20's D17). CHANGELOG [6.7.20]
+fn sys_fchownat(dirfd, path, uid, gid, flags): i64 { return 0 - 38; }
 
 # at-family constants. The Linux values, defined here so the PORTABLE surface is
 # complete: this peer is STANDALONE (it does not include syscalls_linux_common.cyr,
@@ -534,7 +607,7 @@ var AT_REMOVEDIR = 512;          # 0x200
 # VirtualAlloc-backed allocation. The PE reroute intercepts
 # syscall(SYS_MMAP, ...) and emits a VirtualAlloc call with
 # MEM_COMMIT | MEM_RESERVE + PAGE_READWRITE.
-fn sys_mmap(addr, length, prot, flags, fd, offset) {
+fn sys_mmap(addr, length, prot, flags, fd, offset): i64 {
     return syscall(SYS_MMAP, addr, length, prot, flags, fd, offset);
 }
 
@@ -547,7 +620,7 @@ fn sys_mmap(addr, length, prot, flags, fd, offset) {
 # with its full length (lib/freelist.cyr's large blocks). ⛔ Until 6.6.20 this comment claimed
 # the reroute while none existed: syscall 11 returned -38 and every large fl_free on Windows
 # leaked its mapping (lib/freelist.cyr). CHANGELOG [6.6.20]
-fn sys_munmap(addr, length) {
+fn sys_munmap(addr, length): i64 {
     return syscall(SYS_MUNMAP, addr, length);
 }
 
@@ -581,13 +654,18 @@ fn sys_getrandom(buf, len, flags): i64 {
 # DEAD on Windows (the CLI spawns via CreateProcessW reroutes, not fork/exec/
 # wait). Stubbed so the PE cross-build has no undefined-fn reference under the
 # v6.3.2 default reachable-undef hard error. Returns degrade safely (better than
-# the pre-v6.3.2 ud2 stub, which would SIGILL if ever hit).
-# Windows has no fork(); the CLI spawns via CreateProcessW. Returns -1.
-fn sys_fork(): i64 { return 0 - 1; }
-# No execve on Windows; CreateProcessW is used instead. Returns -1.
-fn sys_execve(path, argv, envp): i64 { return 0 - 1; }
-# No POSIX waitpid; process exit is read via GetExitCodeProcess. Returns -1.
-fn sys_waitpid(pid, status_ptr, options): i64 { return 0 - 1; }
+# the pre-v6.3.2 ud2 stub, which would SIGILL if ever hit). Each declines with
+# -ENOSYS (-38), as every PE wrapper with no route does (6.7.20's D17). ⚠ A
+# negative pid is still not a failed fork to a `pid != 0` test: a POSIX fork
+# path needs a PE arm (the guide's "A POSIX fork path is NOT dead on Windows").
+# CHANGELOG [6.7.20]
+# Windows has no fork(); the CLI spawns via CreateProcessW. Declines with -38.
+fn sys_fork(): i64 { return 0 - 38; }
+# No execve on Windows; CreateProcessW is used instead. Declines with -38.
+fn sys_execve(path, argv, envp): i64 { return 0 - 38; }
+# No POSIX waitpid; process exit is read via GetExitCodeProcess. Declines with -38 and
+# leaves the status buffer untouched.
+fn sys_waitpid(pid, status_ptr, options): i64 { return 0 - 38; }
 # POSIX wait-status accessor: on Windows the exit code IS the status. Pass-through.
 fn WEXITSTATUS(status): i64 { return status; }
 # POSIX wait-status predicate: Windows exits are always "exited" (no signals). 1.
@@ -599,13 +677,13 @@ fn WTERMSIG(status): i64 { return 0; }
 # v6.5.19: `cyrius test`'s child deadline polls `sys_waitpid(pid, &st, WNOHANG)`
 # and SIGKILLs on expiry (cbt/build.cyr `run_binary_timed`). Both names are
 # referenced OUTSIDE any target guard so the shared code stays single-path; on
-# Windows the loop is unreachable anyway (`sys_fork` above returns -1, so the poll
+# Windows the loop is unreachable anyway (`sys_fork` above declines with -38, so the poll
 # takes the `w < 0` exit on its first pass). Same stub contract as the block above:
 # degrade safely rather than leave an undefined reference for the PE cross-build.
 var WNOHANG = 1;
 # No POSIX signals on Windows; a process is terminated via TerminateProcess
-# (PE reroute 0xF01D), not kill(2). Returns -1.
-fn sys_kill(pid, sig): i64 { return 0 - 1; }
+# (PE reroute 0xF01D), not kill(2). Declines with -ENOSYS (-38) (6.7.20's D17).
+fn sys_kill(pid, sig): i64 { return 0 - 38; }
 # chmod has no Windows equivalent (ACL model differs); no-op success.
 fn sys_chmod(path, mode): i64 { return 0; }
 # dup2 — Win32 has no dup2, and the PE backend has no route for it (no DuplicateHandle /
@@ -613,30 +691,48 @@ fn sys_chmod(path, mode): i64 { return 0; }
 # answering `newfd` read as a redirect that never happened, and a portable
 # `if (sys_dup2(a, b) < 0)` never saw the failure. CHANGELOG [6.7.15]
 fn sys_dup2(oldfd, newfd): i64 { return 0 - 38; }
-# pipe — Windows has no anonymous-pipe syscall on the reroute table. Fail closed with -1 so a
-# caller's `< 0` path runs (lib/regression.cyr, lib/pam.cyr's Linux-only body); before this the
-# name was UNDEFINED on PE and every call site compiled to a ud2 trap. CHANGELOG [6.6.9] bite 7.
-fn sys_pipe(fds): i64 { return 0 - 1; }
+# dup — no route either (no DuplicateHandle reroute), so it fails closed with -ENOSYS (-38) as
+# sys_dup2 does. CHANGELOG [6.7.20]
+fn sys_dup(fd): i64 { return 0 - 38; }
+# pipe — Windows has no anonymous-pipe syscall on the reroute table. Fail closed with -ENOSYS
+# (-38) so a caller's `< 0` path runs (lib/regression.cyr, lib/pam.cyr's Linux-only body), the
+# fd buffer untouched; before 6.6.9 the name was UNDEFINED on PE and every call site compiled to
+# a ud2 trap, and through 6.7.19 it answered -1 (EPERM). CHANGELOG [6.7.20] (6.7.20's D17)
+fn sys_pipe(fds): i64 { return 0 - 38; }
 # mkdir / unlink / rmdir answer 0 on success, or a negative errno as Linux does: the Win32
 # failure is mapped through the PE backend's GetLastError table, so an existing name is -17,
 # a missing path -2, a non-empty directory -39 (macOS answers its own -66 there) and a refused
-# one -13. Until 6.7.16 every failure was -1. A path the emitter cannot widen (invalid UTF-8)
-# is still -1: no Win32 call was made. CHANGELOG [6.7.16]
+# one -13. Until 6.7.16 every failure was -1. A path the emitter cannot widen answers Darwin's
+# errno without a Win32 call (6.7.21's D4; -1 until then): mkdir of a name that is not valid UTF-8
+# -84 (EILSEQ), unlink / rmdir of one -2, and any of them -36 when the full form passes 32,767
+# units. CHANGELOG [6.7.16] [6.7.21]
 # mkdir — routed to kernel32!CreateDirectoryW by the PE backend's syscall(83)
 # reroute (src/backend/pe/emit.cyr _pe_ensure_createdir, v5.11.22). (Was a no-op
 # `return 0` stub through v6.3.42 — VR-01 surfaced that it never actually created
 # the directory on Windows.)
-fn sys_mkdir(path, mode): i64 { return syscall(83, path, mode); }
+fn sys_mkdir(path, mode): i64 {
+    if (path == 0) { return 0 - 14; }               # -EFAULT, as sys_open (6.7.20)
+    if (load8(path) == 0) { return 0 - 2; }         # -ENOENT, as sys_open (6.7.20)
+    return syscall(83, path, mode);
+}
 # unlink — routed to kernel32!DeleteFileW by the PE backend's syscall(87) reroute
 # (_pe_ensure_deletef, v5.11.22). (Was a no-op `return 0` stub through v6.3.42 —
 # VR-01 surfaced the file was never deleted.)
 # A directory answers -21, as Linux, where DeleteFileW's refusal read -13 (6.7.16's D95).
-fn sys_unlink(path): i64 { return _win_unlink_eacces(path, syscall(87, path)); }
+fn sys_unlink(path): i64 {
+    if (path == 0) { return 0 - 14; }               # -EFAULT, as sys_open (6.7.20)
+    if (load8(path) == 0) { return 0 - 2; }         # -ENOENT, as sys_open (6.7.20)
+    return _win_unlink_eacces(path, syscall(87, path));
+}
 # Remove an empty directory — kernel32!RemoveDirectoryW through the 0xF03B reroute (the one
 # lib/io.cyr's xrmdir already uses). 6.6.10: the reroute existed since 6.6.6 but no
 # `sys_rmdir` did, so a portable caller of the POSIX name failed to COMPILE for PE
 # (tests/tcyr/platform/fs.tcyr). CHANGELOG [6.6.10]
-fn sys_rmdir(path): i64 { return syscall(0xF03B, path); }
+fn sys_rmdir(path): i64 {
+    if (path == 0) { return 0 - 14; }               # -EFAULT, as sys_open (6.7.20)
+    if (load8(path) == 0) { return 0 - 2; }         # -ENOENT, as sys_open (6.7.20)
+    return syscall(0xF03B, path);
+}
 
 # --- v6.5.25: raw floor wrappers this STANDALONE peer never defined ---
 # This file includes nothing, so it inherits nothing: a name missing here is missing for
@@ -649,9 +745,10 @@ fn sys_rmdir(path): i64 { return syscall(0xF03B, path); }
 # used by lib/process_win.cyr's portable getpid(). Only this raw-floor name was absent, so
 # `sys_getpid()` failed to COMPILE for PE while every other peer defines it.
 fn sys_getpid(): i64 { return syscall(61468); }
-# No POSIX parent-pid on Windows (a process does not retain its parent). Honest degrade,
-# matching lib/process_win.cyr's own documented behaviour.
-fn sys_getppid(): i64 { return 0 - 1; }
+# No POSIX parent-pid on Windows (a process does not retain its parent). Declines with
+# -ENOSYS (-38), as every PE wrapper with no route does (6.7.20's D17); lib/process_win.cyr's
+# portable getppid() is its own documented 0. CHANGELOG [6.7.20]
+fn sys_getppid(): i64 { return 0 - 38; }
 
 # ================================================================
 # Stat buffer contract — v6.5.30
@@ -694,12 +791,16 @@ enum Stat {
 # `filesystem_usage` writes `var buf[STATFS_BUFSZ]` then `load64(&buf + STATFS_BLOCKS)`
 # unconditionally. Without these names a PE build of yukti fails to COMPILE. `sys_statfs`
 # below declines with -38, so no byte at these offsets is ever populated on Windows — the
-# values mirror the Linux peer only to keep the buffer-size contract identical.
+# values mirror the Linux peer only to keep the buffer-size contract identical — the three
+# inode / fragment names too (CHANGELOG [6.7.20]).
 enum Statfs {
     STATFS_BSIZE = 8;
     STATFS_BLOCKS = 16;
     STATFS_BFREE = 24;
     STATFS_BAVAIL = 32;
+    STATFS_FILES = 40;
+    STATFS_FFREE = 48;
+    STATFS_FRSIZE = 72;
     STATFS_BUFSZ = 2176;
 }
 
@@ -708,15 +809,61 @@ enum Statfs {
 # refused, and a path of 248+ units is made absolute and `\\?\`-prefixed. ⛔ 6.6.12: it took a
 # path widened HERE with no prefix and a 260-unit cap, so access() of an existing long path was
 # -1 on real Windows while open() of the same path worked.
-# INVALID_FILE_ATTRIBUTES is 0xFFFFFFFF → the path does not exist (or is unreachable).
-# Returns 0 on success and -1 otherwise, the POSIX contract callers expect.
+# INVALID_FILE_ATTRIBUTES is 0xFFFFFFFF: the failure answers its -errno through the PE errno table
+# (0xF04F), as open() answers — a missing name -2 and a refusal -13 (6.7.21's a11), a name the
+# emitter cannot widen -2 (invalid UTF-8) or -36 (a full form past 32,767 units; 6.7.21's D4: the
+# refused reroute sets the code). Every failure answered -1 until 6.7.21. 0 when the name exists
+# (a symlink: when its target does, below).
 # NOTE: existence only. W_OK is deliberately NOT modelled from FILE_ATTRIBUTE_READONLY —
 # a read-only ACL, a directory and a locked file all differ from the DOS attribute bit, and
 # a wrong "writable" answer is worse than an unmodelled one. Callers needing write
 # permission should attempt the open and handle the failure. CHANGELOG [6.6.12]
+# A SYMLINK IS FOLLOWED, as Linux's and macOS's access follow it (6.7.21's D5, the user,
+# 2026-12-14: "Follow the link"): GetFileAttributesW reads a final reparse point itself, so a
+# dangling link answered 0; a reparse point is asked through `_win_access_link`, and a dangling
+# link is -2. lib/io.cyr's `_io_name_exists` asks the name itself (O_EXCL's EEXIST is about the
+# name). CHANGELOG [6.7.21]
 fn sys_access(path, mode): i64 {
     var attrs = syscall(61465, path);
-    if (attrs == 4294967295) { return 0 - 1; }
+    if (attrs == 4294967295) { return syscall(0xF04F); }   # GetLastError as -errno (6.7.21)
+    if ((attrs & 1024) == 0) { return 0; }                 # FILE_ATTRIBUTE_REPARSE_POINT clear
+    return _win_access_link(path, attrs);
+}
+
+# access() of a reparse point `path` (its attributes `attrs` carry FILE_ATTRIBUTE_REPARSE_POINT). A
+# name surrogate — a symlink or a junction, asked through a handle on the link itself (O_DIRECTORY |
+# O_NOFOLLOW: BACKUP_SEMANTICS + OPEN_REPARSE_POINT, never followed) — is opened following it with
+# O_DIRECTORY alone, the raw open's BACKUP_SEMANTICS, which opens a file or a directory alike (a
+# plain read-only open refuses a directory -13), and that open's errno answers: a dangling link -2,
+# a loop -40. A target the open REACHED but would not open exists, and access asks existence, so
+# the answer is 0, as Linux's F_OK through the link (the attributes of a live link answered 0
+# before 6.7.21, so no live link turns into a refusal). Two shapes: (1) the open asks GENERIC_READ,
+# so an ACL refusing the caller, a file another program holds without share-read (wine refuses that
+# open; cass's administrator opens it) and, on real Windows, a directory behind a FILE link, which
+# Windows does not follow, fail -13; (2) real Windows does not follow a DIRECTORY link (or junction:
+# FILE_ATTRIBUTE_DIRECTORY on the reparse point) to a FILE either — ERROR_DIRECTORY, -20 (cass; wine
+# and Linux follow it, 0). A -20 through a FILE link keeps Linux's ENOTDIR (a target spelled `f/`),
+# and a name under a file further along fails -2 there, not -20 (cass). Any other reparse point (a
+# cloud placeholder, a dedup file, an app-exec alias) is a file, not a redirection — the
+# O_NOFOLLOW rule above — and exists. Nothing opened here is handed back. Also a Windows host's
+# cxvm answer to a guest's access (programs/cxvm.cyr, `_cx_win_access_link` since 6.7.20).
+# CHANGELOG [6.7.21]
+fn _win_access_link(path, attrs): i64 {
+    var q = syscall(SYS_OPEN, path, 196608, 0);              # O_DIRECTORY | O_NOFOLLOW: the link itself
+    if (q >= 0) {
+        var at = _win_handle_tag(q);
+        syscall(SYS_CLOSE, q);
+        if (at != 0 - 1) {
+            if (_win_is_surrogate(at) == 0) { return 0; }
+        }
+    }
+    var h = syscall(SYS_OPEN, path, 65536, 0);               # O_DIRECTORY: followed, a file or a directory
+    if (h == 0 - 13) { return 0; }                           # reached, not readable: it exists
+    if (h == 0 - 20) {
+        if ((attrs & 16) != 0) { return 0; }                 # a directory link to a file: it exists
+    }
+    if (h < 0) { return h; }
+    syscall(SYS_CLOSE, h);
     return 0;
 }
 
@@ -724,8 +871,10 @@ fn sys_access(path, mode): i64 {
 # a loopback pair from, so this is an honest degrade rather than an emulation. A real one
 # needs a NEW PE pseudo-syscall plus fd↔HANDLE namespace decisions — a design-level task,
 # NOT the wrapper-parity item the roadmap bundled it with. Filed separately; this line only
-# stops the hard compile error, which is what blocked PE builds.
-fn sys_socketpair(domain, type, protocol, fds): i64 { return 0 - 1; }
+# stops the hard compile error, which is what blocked PE builds. Declines with -ENOSYS (-38),
+# the fd buffer untouched, as every PE wrapper with no route does (6.7.20's D17).
+# CHANGELOG [6.7.20]
+fn sys_socketpair(domain, type, protocol, fds): i64 { return 0 - 38; }
 
 # ── v6.6.5: PE peers for the new lib/syscalls_linux_common.cyr wrappers.
 # This peer is STANDALONE (it does not include linux_common), so a PE build of any
@@ -735,7 +884,8 @@ fn sys_socketpair(domain, type, protocol, fds): i64 { return 0 - 1; }
 # Send a message over a socket. Declines on Windows: ws2_32's WSASendMsg is a different
 # contract (OVERLAPPED + a WSAMSG layout), not a renumber of this one.
 fn sys_sendmsg(fd, msghdr, flags): i64 { return 0 - 38; }
-# Send a datagram to an address. Declines on Windows for the same reason as sys_sendmsg.
+# Send a datagram to an address. Declines, as the raw socket wrappers do (see the block on
+# sys_socket): lib/net.cyr's sock_sendto / sock_sendto6 send one over ws2_32's sendto (6.7.21).
 fn sys_sendto(fd, buf, len, flags, dstaddr, dstaddrlen): i64 { return 0 - 38; }
 # Set a file's length by descriptor — REAL since 6.6.9 (it declined with -38 before). Windows
 # sets the end of file at the CURRENT file pointer (SetEndOfFile, reroute 0xF03F), so this
@@ -806,8 +956,14 @@ fn sys_truncate(path, length): i64 {
 # (ERROR_PRIVILEGE_NOT_HELD, a code the Win32 table leaves -1); a path error is answered before
 # that check. 0 on success, or the flagged call's negative errno, as Linux answers: a link under
 # a missing directory -2, an existing link path -17, elevated or not (6.7.16's D94; every failure
-# was -1 before). A resolved target too long to probe is still -1, as a path the widen refuses
-# is.
+# was -1 before). A name Windows cannot store answers Darwin's errno (6.7.21's D4; -1 until then):
+# a target or link name that is not valid UTF-8 -84 (EILSEQ), one past 32,767 units -36
+# (ENAMETOOLONG), the target's first. A relative target's full form is taken against the link's
+# directory, as the kind probe resolves it, and answered -36 there without the call (the route
+# decodes a relative target only: wine made a 0-byte file at the link path for one). An existing
+# DIRECTORY at the link path is -17 too: real Windows refuses the link there ERROR_ACCESS_DENIED
+# (-13 through the table; wine says ERROR_ALREADY_EXISTS), so a -13 asks the name, D95's shape
+# (6.7.20; measured on cass elevated and not). CHANGELOG [6.7.20] [6.7.21]
 # ⛔ 6.7.12 — both paths go to the reroute NARROW (UTF-8), and the emitter widens them: the link
 # path is made absolute and `\\?\`-prefixed at 248+ units, as open() / mkdir() / rename() do;
 # the target is stored verbatim, so a relative one is decoded only ('/' → '\'), never made
@@ -816,6 +972,15 @@ fn sys_truncate(path, length): i64 {
 # path over MAX_PATH (260 units) failed -1 on a Windows without process-wide long paths while
 # open() of the same path worked. CHANGELOG [6.6.9], [6.7.12]
 fn sys_symlink(target, linkpath): i64 {
+    # One name at a time, in Linux's order: do_symlinkat answers the target's getname error before
+    # the link name's, so symlink("", NULL) is -2, not -14. CHANGELOG [6.7.20]
+    if (target == 0) { return 0 - 14; }             # -EFAULT, as sys_open (6.7.20)
+    # An empty target is -2 (-ENOENT), as Linux answers it: CreateSymbolicLinkW refused it with a
+    # code the Win32 table leaves -1 (cass), which reads as the link policy, and wine made the link.
+    # CHANGELOG [6.7.20]
+    if (load8(target) == 0) { return 0 - 2; }
+    if (linkpath == 0) { return 0 - 14; }
+    if (load8(linkpath) == 0) { return 0 - 2; }     # an empty link name: -ENOENT, as sys_open (6.7.20)
     # The resolved target, NARROW, for the kind probe (the GetFileAttributesW reroute takes UTF-8
     # and widens it into 32768 units, so 98304 bytes hold anything it can accept: a longer join is
     # past what Windows can resolve through the link at all, and is refused).
@@ -841,7 +1006,7 @@ fn sys_symlink(target, linkpath): i64 {
             li = li + 1;
         }
     }
-    if (ls + 1 + tn + 1 > 98304) { return 0 - 1; }   # refused, never cut
+    if (ls + 1 + tn + 1 > 98304) { return 0 - 36; }  # refused, never cut: -ENAMETOOLONG (6.7.21)
     var ri = 0;
     while (ri <= ls) {
         store8(&rr + ri, load8(linkpath + ri));
@@ -857,12 +1022,17 @@ fn sys_symlink(target, linkpath): i64 {
     var at = syscall(61465, &rr);                 # GetFileAttributesW (narrow; 6.6.12)
     if (at != 4294967295) {
         if ((at & 16) != 0) { kind = 1; }         # SYMBOLIC_LINK_FLAG_DIRECTORY
+    } elif (syscall(0xF04F) == 0 - 36) {
+        return 0 - 36;                            # the resolved target is past 32,767 units (6.7.21's D4)
     }
     # 0 / -errno since 6.7.16 (the BOOLEAN before); the flagless retry only on -22 (see above).
     # CHANGELOG [6.7.16]
     var r = syscall(61502, linkpath, target, kind | 2);   # narrow (6.7.12)
-    if (r != 0 - 22) { return r; }
-    return syscall(61502, linkpath, target, kind);
+    if (r == 0 - 22) { r = syscall(61502, linkpath, target, kind); }
+    if (r == 0 - 13) {
+        if (_win_is_dir(linkpath) == 1) { return 0 - 17; }   # the name exists: Linux's EEXIST
+    }
+    return r;
 }
 # Filesystem statistics by path. Declines on Windows: the nearest peer is GetDiskFreeSpaceExW,
 # a kernel32 import with three out-params and a wide path — a different contract, not a
@@ -873,6 +1043,8 @@ fn sys_fstatfs(fd, buf): i64 { return 0 - 38; }
 # f_bsize accessor — present so cross-platform source compiles for PE. Never reached with a
 # populated buffer, because sys_statfs above always declines.
 fn statfs_bsize(buf): i64 { return 0; }
+# f_frsize accessor — present so cross-platform source compiles for PE; 0, as statfs_bsize.
+fn statfs_frsize(buf): i64 { return 0; }
 # Create an anonymous in-memory file. Declines on Windows: the nearest object is a named
 # section (CreateFileMappingW), a different object model with no fd.
 fn sys_memfd_create(name, flags): i64 { return 0 - 38; }
@@ -1042,6 +1214,33 @@ fn sys_fstatat(dirfd, path, buf, flags): i64 { return 0 - 38; }
 fn sys_mount(source, target, fstype, flags, data): i64 { return 0 - 38; }
 # Unmount a filesystem. Declines, same reason as sys_mount.
 fn sys_umount2(target, flags): i64 { return 0 - 38; }
+# 6.7.20 — the fd-based mount API declines too (Windows has no mount fds), and the constants its
+# callers pass are named here, so portable source compiles for PE. CHANGELOG [6.7.20]
+# MountApi mirrors lib/syscalls_linux_common.cyr's (this peer is standalone).
+enum MountApi {
+    FSOPEN_CLOEXEC = 1;
+    FSMOUNT_CLOEXEC = 1;
+    FSCONFIG_SET_FLAG = 0;
+    FSCONFIG_SET_STRING = 1;
+    FSCONFIG_CMD_CREATE = 6;
+    MOUNT_ATTR_RDONLY = 1;
+    MOUNT_ATTR_NOSUID = 2;
+    MOUNT_ATTR_NODEV = 4;
+    MOUNT_ATTR_NOEXEC = 8;
+    MOVE_MOUNT_F_EMPTY_PATH = 4;
+    OPEN_TREE_CLONE = 1;
+    OPEN_TREE_CLOEXEC = 524288;
+}
+# Clone or open a mount as an fd. Declines, same reason as sys_mount.
+fn sys_open_tree(dfd, path, flags): i64 { return 0 - 38; }
+# Move or attach a mount. Declines, same reason as sys_mount.
+fn sys_move_mount(from_dfd, from_path, to_dfd, to_path, flags): i64 { return 0 - 38; }
+# Open a filesystem context. Declines, same reason as sys_mount.
+fn sys_fsopen(fsname, flags): i64 { return 0 - 38; }
+# Configure a filesystem context. Declines, same reason as sys_mount.
+fn sys_fsconfig(fd, cmd, key, value, aux): i64 { return 0 - 38; }
+# Make a detached mount of a filesystem context. Declines, same reason as sys_mount.
+fn sys_fsmount(fd, flags, attr_flags): i64 { return 0 - 38; }
 # Flush a file (data + metadata) to storage. NOT a decline like the block above: it issues
 # the LINUX number 74 — the sys_mkdir/sys_unlink 83/87 shape — so the PE backend owns the
 # meaning. With the 6.6.7 route, 74/75 at argc 2 go to kernel32!FlushFileBuffers (0, or the
@@ -1190,7 +1389,17 @@ fn sys_qpc_ns(): i64 {
 # ⚠ MoveFileExW moves a file across volumes only with MOVEFILE_COPY_ALLOWED, which is not set, so
 # a cross-volume rename fails ERROR_NOT_SAME_DEVICE, which the Win32 table maps to -18 (EXDEV), as
 # rename(2) answers (6.7.17's D96; it was -1). CHANGELOG [6.7.17]
-fn sys_rename(oldpath, newpath): i64 { return _win_rename(oldpath, newpath); }
+# A file onto a file another descriptor holds open is replaced, as Linux does (6.7.21's a12; it was
+# -13): `_win_rename` retries MoveFileExW's -13 by handle with POSIX semantics. CHANGELOG [6.7.21]
+fn sys_rename(oldpath, newpath): i64 {
+    # One name at a time, in Linux's order: do_renameat2 answers the old name's getname error before
+    # the new name's, so rename("", NULL) is -2, not -14. CHANGELOG [6.7.20]
+    if (oldpath == 0) { return 0 - 14; }            # -EFAULT, as sys_open (6.7.20)
+    if (load8(oldpath) == 0) { return 0 - 2; }      # -ENOENT (6.7.20)
+    if (newpath == 0) { return 0 - 14; }
+    if (load8(newpath) == 0) { return 0 - 2; }
+    return _win_rename(oldpath, newpath);
+}
 
 # GetModuleFileNameW(NULL, wbuf, cch) — 0xF03A (61498), the Windows source for the full
 # path of THIS executable. `cch` is the buffer capacity in WCHARs (wbuf must hold
@@ -1281,3 +1490,327 @@ fn _win_job_start(pi, kill_on_close): i64 {
 
 # End every process in `job` with exit code `code` (TerminateJobObject). Returns the BOOL.
 fn _win_job_kill(job, code): i64 { return syscall(0xF042, job, code); }
+
+# ================================================================
+# Command lines from argv (6.7.19) — one element is ONE argument
+# ================================================================
+# ⛔ 6.7.19 (a12) — Win32 hands a child ONE command-line string and the child splits it itself, by
+# the CommandLineToArgvW / MSVC CRT rules (lib/args_win.cyr's args_init is that split). The argv
+# verbs — lib/process_win.cyr's exec_* family and run / run_capture / spawn, lib/async_win.cyr's
+# async_spawn_process / async_run_process — joined the elements with spaces and quoted none, so
+# "a b" reached the child as two arguments and "" as none, where every other target's execve
+# passes each element as one (measured under wine: `exec_env([prog, "a b"])` gave the child argc
+# 3, `exec_env([prog, ""])` argc 1). Each element is now written so that split gives it back byte
+# for byte:
+#   * element 0, the program, has a rule of its own (CreateProcessW finds the program by it too):
+#     a quoted one runs to the NEXT `"`, with no escapes; a bare one to the first space or tab. It
+#     is quoted when it is empty or holds a space, tab, LF or VT, and written as is otherwise. A
+#     `"` in it cannot be written at all (no Windows file name holds one): refused by name.
+#   * any other element goes as is when it is non-empty and holds no space, tab, LF, VT or `"`.
+#     Otherwise it is quoted: a run of backslashes before a `"` is doubled, plus one that escapes
+#     the quote; a run at the end is doubled (the closing quote follows it); any other backslash
+#     is literal.
+# The `cmd /s /c` shell-line builders (exec_cmd, `_win_compile_spawn`, cbt's) take a shell line,
+# not an argv, and do not come here. CHANGELOG [6.7.19]
+
+# Write the NUL-terminated message `m` to stderr.
+fn _win_say(m): i64 {
+    var n = 0;
+    while (load8(m + n) != 0) { n = n + 1; }
+    return sys_write(2, m, n);
+}
+
+# Store the UTF-16LE unit `c` at byte offset `o` of `wbuf`. Returns the new offset.
+fn _win_wput(wbuf, o, c): i64 {
+    store8(wbuf + o, c & 0xFF);
+    store8(wbuf + o + 1, (c >> 8) & 0xFF);
+    return o + 2;
+}
+
+# ⛔ 6.7.19 — A COMMAND LINE IS UTF-16 AND A CYRIUS STRING IS UTF-8. Every byte was zero-extended
+# into one unit, so a non-ASCII argument reached the child re-encoded — `café 日😀`, 13 bytes,
+# arrived as 22 under wine (`cafÃ©…`) — and a program at a non-ASCII path could not be started at all
+# — the narrow-path reroutes have written a UTF-8 path as its characters since 6.6.11, so a file
+# cyrius created there was not the name a command line asked for. A well-formed UTF-8 sequence is
+# now written as its character (a surrogate pair past U+FFFF). A byte that begins none — a stray
+# continuation byte, an overlong or surrogate form, a cut sequence, past U+10FFFF — is still
+# zero-extended (as Latin-1): it has no UTF-16 form, and an overlong `"` (C0 A2) never becomes a
+# quote, so a byte check made on the UTF-8 (`_w_cmd_operand_bad`) still holds on the line.
+# CHANGELOG [6.7.19]
+
+# The length of the well-formed UTF-8 sequence at `p` — 2, 3 or 4 bytes, by Unicode's table of
+# well-formed sequences (no overlong form, no surrogate, nothing past U+10FFFF) — or 0 when the byte
+# there begins none (an ASCII byte included). Never reads past a NUL: the first byte out of range
+# stops it.
+fn _win_u8_len(p): i64 {
+    var c = load8(p);
+    if (c < 0xC2 || c > 0xF4) { return 0; }
+    var lo = 0x80;
+    var hi = 0xBF;
+    if (c == 0xE0) { lo = 0xA0; }
+    if (c == 0xED) { hi = 0x9F; }
+    if (c == 0xF0) { lo = 0x90; }
+    if (c == 0xF4) { hi = 0x8F; }
+    var n = 2;
+    if (c >= 0xE0) { n = 3; }
+    if (c >= 0xF0) { n = 4; }
+    var b = load8(p + 1);
+    if (b < lo || b > hi) { return 0; }
+    var k = 2;
+    while (k < n) {
+        b = load8(p + k);
+        if (b < 0x80 || b > 0xBF) { return 0; }
+        k = k + 1;
+    }
+    return n;
+}
+
+# The bytes the character at `p` spans: its well-formed UTF-8 sequence, else 1.
+fn _win_u8_step(p): i64 {
+    var n = _win_u8_len(p);
+    if (n == 0) { return 1; }
+    return n;
+}
+
+# The UTF-16 units the character at `p` takes: 2 for a 4-byte sequence (a surrogate pair), else 1.
+fn _win_u8_units(p): i64 {
+    if (_win_u8_len(p) == 4) { return 2; }
+    return 1;
+}
+
+# Store the character at `p` at byte offset `o` of UTF-16LE `wbuf`: a well-formed UTF-8 sequence
+# as its unit or surrogate pair, any other byte zero-extended. Returns the new offset; the caller
+# steps `p` by `_win_u8_step`.
+fn _win_put_char(wbuf, o, p): i64 {
+    var n = _win_u8_len(p);
+    var c = load8(p);
+    if (n == 0) { return _win_wput(wbuf, o, c); }
+    var cp = ((c & 0x1F) << 6) | (load8(p + 1) & 0x3F);
+    if (n == 3) { cp = ((c & 0x0F) << 12) | ((load8(p + 1) & 0x3F) << 6) | (load8(p + 2) & 0x3F); }
+    if (n == 4) {
+        cp = ((c & 0x07) << 18) | ((load8(p + 1) & 0x3F) << 12) | ((load8(p + 2) & 0x3F) << 6);
+        cp = (cp | (load8(p + 3) & 0x3F)) - 0x10000;
+        o = _win_wput(wbuf, o, 0xD800 + (cp >> 10));
+        return _win_wput(wbuf, o, 0xDC00 + (cp & 0x3FF));
+    }
+    return _win_wput(wbuf, o, cp);
+}
+
+# ⛔ 6.7.19 (a13) — AN ENVIRONMENT VALUE IS UTF-16 TOO. The block a parent hands a child
+# (`_win_wenvblock_vec`, lib/process_win.cyr; `_asw_wenvblock`, lib/async_win.cyr) zero-extended
+# every byte, and getenv read through GetEnvironmentVariableA, which answers in the ANSI code page:
+# `café 日` (9 bytes) reached a cyrius child with its 0x97 byte turned to '?' under wine and on Windows. The
+# writers now put each character as the command line's are put (`_win_put_char`), and getenv asks
+# GetEnvironmentVariableW (0xF050) with `_win_wide`'s name and gives the value back as UTF-8
+# (`_win_u8_from_wide`). CHANGELOG [6.7.19]
+
+# A UTF-16LE copy, NUL-terminated, of the NUL-terminated UTF-8 cstr `s` on the heap: each well-formed
+# UTF-8 sequence as its character, any other byte as its Latin-1 unit (`_win_put_char`). 0 when the
+# heap cannot hold it. A character never takes more units than bytes, so `strlen` sizes it.
+fn _win_wide(s): i64 {
+    var n = 0;
+    while (load8(s + n) != 0) { n = n + 1; }
+    var w = alloc(n * 2 + 2);
+    if (w == 0) { return 0; }
+    var o = 0;
+    var i = 0;
+    while (load8(s + i) != 0) {
+        o = _win_put_char(w, o, s + i);
+        i = i + _win_u8_step(s + i);
+    }
+    _win_wput(w, o, 0);
+    return w;
+}
+
+# The UTF-16 unit at index `i` of UTF-16LE `w`.
+fn _win_wget(w, i): i64 {
+    return load8(w + i * 2) | (load8(w + i * 2 + 1) << 8);
+}
+
+# 1 when units `i` and `i + 1` of the `n` at `w` are a surrogate pair (a high, then a low), else 0.
+fn _win_wpair(w, i, n): i64 {
+    if (i + 1 >= n) { return 0; }
+    var hi = _win_wget(w, i);
+    var lo = _win_wget(w, i + 1);
+    if (hi < 0xD800 || hi > 0xDBFF) { return 0; }
+    if (lo < 0xDC00 || lo > 0xDFFF) { return 0; }
+    return 1;
+}
+
+# Store code point `cp` (at most U+10FFFF) as UTF-8 at byte offset `o` of `d`. Returns the new offset.
+fn _win_put_u8(d, o, cp): i64 {
+    if (cp < 0x80) {
+        store8(d + o, cp);
+        return o + 1;
+    }
+    if (cp < 0x800) {
+        store8(d + o, 0xC0 | (cp >> 6));
+        store8(d + o + 1, 0x80 | (cp & 0x3F));
+        return o + 2;
+    }
+    if (cp < 0x10000) {
+        store8(d + o, 0xE0 | (cp >> 12));
+        store8(d + o + 1, 0x80 | ((cp >> 6) & 0x3F));
+        store8(d + o + 2, 0x80 | (cp & 0x3F));
+        return o + 3;
+    }
+    store8(d + o, 0xF0 | (cp >> 18));
+    store8(d + o + 1, 0x80 | ((cp >> 12) & 0x3F));
+    store8(d + o + 2, 0x80 | ((cp >> 6) & 0x3F));
+    store8(d + o + 3, 0x80 | (cp & 0x3F));
+    return o + 4;
+}
+
+# The `n` UTF-16LE units at `w` as a NUL-terminated UTF-8 cstr on the heap, sized to it: a surrogate
+# pair as its 4-byte character, a lone surrogate as its 3-byte form (as lib/args.cyr's `_args_w2u8`
+# gives an argument back; a value Windows holds may carry one, a cyrius writer never makes one). So a
+# value `_win_wide` wrote comes back byte for byte, but for a byte it kept as Latin-1, which comes
+# back as that character's UTF-8 (0x97 as C2 97). 0 when the heap cannot hold it.
+fn _win_u8_from_wide(w, n): i64 {
+    var len = 0;
+    var i = 0;
+    while (i < n) {
+        var c = _win_wget(w, i);
+        if (_win_wpair(w, i, n) == 1) {
+            len = len + 4;
+            i = i + 2;
+        } else {
+            len = len + 1;
+            if (c >= 0x80) { len = len + 1; }
+            if (c >= 0x800) { len = len + 1; }
+            i = i + 1;
+        }
+    }
+    var d = alloc(len + 1);
+    if (d == 0) { return 0; }
+    var o = 0;
+    var j = 0;
+    while (j < n) {
+        var cp = _win_wget(w, j);
+        var k = 1;
+        if (_win_wpair(w, j, n) == 1) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (_win_wget(w, j + 1) - 0xDC00);
+            k = 2;
+        }
+        o = _win_put_u8(d, o, cp);
+        j = j + k;
+    }
+    store8(d + o, 0);
+    return d;
+}
+
+# 1 when byte `c` makes an element need quotes: a space, tab, LF, VT or `"`.
+fn _win_arg_special(c): i64 {
+    if (c == 32 || c == 9 || c == 10 || c == 11 || c == 34) { return 1; }
+    return 0;
+}
+
+# 1 when element `s` is written as is: it is non-empty and holds no `_win_arg_special` byte.
+fn _win_arg_bare(s): i64 {
+    if (load8(s) == 0) { return 0; }
+    var i = 0;
+    while (load8(s + i) != 0) {
+        if (_win_arg_special(load8(s + i)) == 1) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# The UTF-16 units element `s` takes on the command line (element 0 when `first` is 1), quotes and
+# escapes included — exactly what `_win_arg_put` writes. -1 for an element 0 holding a `"`.
+fn _win_arg_wlen(s, first): i64 {
+    var n = 0;                                    # bytes
+    var u = 0;                                    # UTF-16 units, as written bare
+    while (load8(s + n) != 0) {
+        if (first == 1 && load8(s + n) == 34) { return 0 - 1; }
+        u = u + _win_u8_units(s + n);
+        n = n + _win_u8_step(s + n);
+    }
+    if (_win_arg_bare(s) == 1) { return u; }
+    if (first == 1) { return u + 2; }
+    var w = u + 2;                                # and the two quotes
+    var bs = 0;
+    var i = 0;
+    while (i < n) {
+        var c = load8(s + i);
+        if (c == 92) { bs = bs + 1; }
+        else {
+            if (c == 34) { w = w + bs + 1; }       # the run before it doubled, and its escape
+            bs = 0;
+        }
+        i = i + 1;
+    }
+    return w + bs;                                # a run before the closing quote: doubled
+}
+
+# Write element `s` at byte offset `o` of UTF-16LE `wbuf`, as `_win_arg_wlen` measures it (element
+# 0 when `first` is 1; the caller has refused an element 0 holding a `"`). Returns the new offset.
+fn _win_arg_put(wbuf, o, s, first): i64 {
+    var bare = _win_arg_bare(s);
+    if (bare == 0) { o = _win_wput(wbuf, o, 34); }
+    var i = 0;
+    var go = 1;
+    while (go == 1) {
+        var bs = 0;
+        if (bare == 0 && first == 0) {
+            while (load8(s + i) == 92) { bs = bs + 1; i = i + 1; }
+        }
+        var c = load8(s + i);
+        if (c == 34 || c == 0) { bs = bs * 2; }   # before a quote or the closing quote: doubled
+        if (c == 34) { bs = bs + 1; }             # and one more escapes the quote itself
+        while (bs > 0) { o = _win_wput(wbuf, o, 92); bs = bs - 1; }
+        if (c == 0) { go = 0; }
+        else {
+            o = _win_put_char(wbuf, o, s + i);
+            i = i + _win_u8_step(s + i);
+        }
+    }
+    if (bare == 0) { o = _win_wput(wbuf, o, 34); }
+    return o;
+}
+
+# Name a command line the heap cannot hold, so every 0 an argv builder answers has been named (cbt's
+# `_win_cmdline` prints "refused, above" after one; the heap path was silent). Returns 0.
+# CHANGELOG [6.7.19]
+fn _win_line_oom(): i64 {
+    _win_say("error: out of memory for a Windows command line\n");
+    return 0;
+}
+
+# A writable UTF-16LE command line (CreateProcessW may write into it) holding the `n` cstrs of the
+# argv array `av`, each ONE argument to the child, space-separated and NUL-terminated. 0 after a
+# NAMED refusal — an element 0 holding a `"`, a line past Windows' documented 32,767 characters
+# (the NUL included; wine ran a 40,000-character line, real Windows is documented to refuse it),
+# or a heap that cannot hold the line
+# (`_win_line_oom`): every caller then reports a failed spawn.
+fn _win_argv_wline(av, n): i64 {
+    var total = 1;
+    if (n > 0) { total = n; }                     # n - 1 separating spaces and the NUL
+    var i = 0;
+    while (i < n) {
+        var l = _win_arg_wlen(load64(av + i * 8), i == 0);
+        if (l < 0) {
+            _win_say("error: a Windows program path cannot hold a double quote: ");
+            _win_say(load64(av));
+            _win_say("\n");
+            return 0;
+        }
+        total = total + l;
+        i = i + 1;
+    }
+    if (total > 32767) {
+        _win_say("error: command line exceeds the Windows 32767-character limit\n");
+        return 0;
+    }
+    var wbuf = alloc(total * 2);
+    if (wbuf == 0) { return _win_line_oom(); }
+    var o = 0;
+    var j = 0;
+    while (j < n) {
+        if (j > 0) { o = _win_wput(wbuf, o, 32); }
+        o = _win_arg_put(wbuf, o, load64(av + j * 8), j == 0);
+        j = j + 1;
+    }
+    _win_wput(wbuf, o, 0);
+    return wbuf;
+}

@@ -20,6 +20,167 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > The path changed at 2.0.0 because the port created `rust-old/` by moving the
 > Rust aside, so the era decides which form resolves.
 
+## [2.4.0] - cyrius 6.7.24, and one allocation per buffer
+
+Minor release: prani moves to cyrius 6.7.24 and to the dependency set built on it. Three
+things that waited on cyrius or svara are done. Both float formats compile one source, a
+buffer takes its room once, and a tract keeps its glottal source.
+
+**Consumers need cyrius 6.7.23 or later**, in either format, from 6.7.2: hisab 3.6.0
+declares functions that return `f32`, which cyrius 6.7.22 refuses to compile.
+**2,864 assertions / 22 suites, in each format.**
+
+**No sample moved.** A sweep of 33.2 million samples (every species, vocalization and
+intent at several rates, and streams, bouts, phrases, choruses, both spatial effects,
+direct tract calls and JSON) hashes the same as 2.3.3 built on cyrius 6.7.18, in each
+format, on x86_64 and, under qemu, on aarch64.
+
+### Added
+
+- **`prani_vec_with_capacity(n)` and `prani_vec_reserve(v, n)`** (`src/error.cyr`): a vec
+  with room for `n` samples, and room for `n` more. Both are part of the allocation
+  funnel (ADR-0008): a count no vec can hold is `PRANI_ERR_INVALID_VOCALIZATION`, and a
+  refused allocation is `PRANI_ERR_ALLOC` with the vec unchanged.
+
+### Changed
+
+- ⚠ **The derived JSON decoders read some values differently, and no error says so.** These
+  are the decoders of `PrRng`, `DcBlocker`, the fatigue and emotion types,
+  `IntentModifiers`, `SpeciesParams`, `CallElement` and `CallBout`. From 2.3.3 on cyrius
+  6.7.18:
+  - ⚠ **A number written as a string, `"5"`, is 0 in the pairs form**,
+    `<Type>_from_json(pairs)`, where it read as 5. Write the number bare.
+  - ⚠ **Any other string, an array or an object in an integer field is 0 there too.** Its
+    digits used to be joined into a number: `[1,2]` read as 12.
+  - ⚠ **A fraction or an exponent is dropped there.** Its digits were joined on: `1.5` is 1,
+    where it was 15, and `1e3` is 1, where it was 13.
+  - `<Type>_from_json_str` reads three kinds of member that it gave as 0: one with a tab, a
+    line feed or a carriage return beside its colon; one after a key that holds an escaped
+    quote, in most such documents (the quote also sent it past the end of some); and one
+    after a missing comma, where that is ignored (after a space, a string or a bracket).
+
+  The two forms disagreed about each of these, and now agree.
+- ⚠ **The JSON decoders refuse documents they used to read.** What changes from 2.3.3 on
+  cyrius 6.7.18:
+  - **Every decoder refuses a raw control byte, or bytes that are not UTF-8, in any string
+    or key**, a member's it does not read included. An escaped control character still
+    decodes.
+  - **A preset whose name is not UTF-8 does not read back.** `preset_make` takes such a
+    name (`é` in Latin-1, say) and `preset_to_json` writes its bytes, both as before, but
+    `preset_from_json_str` refuses the document. A UTF-8 name reads back.
+  - **The four hand-written decoders** (`crvoice_`, `crtract_`, `preset_` and
+    `sequence_call_phrase_from_json_str`) refuse a `-0` in an integer field, and a number
+    past the largest double, such as `1e400`, anywhere. They stop refusing a document for
+    an integer outside 64 signed bits in a member they do not read.
+  - **The ten derived decoders** refuse a repeated key, as the hand-written ones do since
+    2.1.1; a document cut off before its closing brace; a key with no quotes, colon or
+    value; a nested value closed by the wrong bracket; a comma missing right after a number;
+    and more than 128 levels of nesting. `{"state":1,"state":2}` used to decode with the
+    last value and a cut document with the members before the cut. A document cut inside a
+    key was read past its end, which could end the process.
+  - **Their pairs form** answers 0 for a null `pairs`, where it gave a zero-filled struct.
+- **Both JSON changes are the toolchain's.** The JSON parser is the stdlib's and the derived
+  decoders are the compiler's: 2.3.3 built on cyrius 6.7.24 answers the same way. The two
+  lists above are what was found, not a promise that nothing else moved. For the derived
+  decoders both releases read 59,432 documents with one thing changed in each, and 320,000
+  random ones. `docs/architecture/input-ranges.md` has the tables, and how they were made.
+- **Dependencies**: cyrius 6.7.18 → 6.7.24, svara 3.14.0 → 3.15.0, naad 2.3.5 → 2.3.6,
+  hisab 3.5.0 → 3.6.0, goonj 2.3.2 → 2.4.0 (with the stdlib's bayan 1.11.7, ganita 1.5.1
+  and sakshi 2.7.1).
+- **A render retains a third of the memory it did.** The stdlib had no way to create a
+  vec at its final size, so every buffer grew by doubling, and each size it passed
+  through stayed in an arena that frees nothing. cyrius 6.7.21 added one. Measured with
+  `alloc_used()` at 44.1 kHz, in the f64 build:
+
+  | | 2.3.3 | 2.4.0 |
+  |---|---:|---:|
+  | a 1 s wolf howl | 1,095,760 B | 363,144 B |
+  | a 1 s cat purr | 1,050,392 B | 355,312 B |
+  | a 1 s crow screech | 1,095,288 B | 362,800 B |
+  | a bout of five 0.05 s dog barks, 0.1 s apart, with its voice | 952,472 B | 367,232 B |
+  | `stream_new` | 18,680 B | 10,048 B |
+  | the rest of a 1 s stream, all fills | 28,000 B | 0 B |
+
+- **A stream fill allocates nothing.** Each 20 ms block built a new svara glottal source,
+  560 bytes that the arena kept. `crtract_new` now builds a voiced tract's source, and
+  each block restarts it with svara 3.15.0's `svara_glottal_restart`, which puts a source
+  exactly where a new one starts. The samples are the same, and so are the errors.
+- **`prani_vec_extend` and `prani_vec_push_zeros` leave the vec unchanged when they
+  fail.** They take the room for the whole call first, where a refused grow used to stop
+  them part way.
+- **`pr_min` and `pr_max` ignore a NaN on either side**, which is the stdlib's rule since
+  cyrius 6.7.21. A NaN as the second argument used to come back. No other prani function's
+  answer changes. Two of them pass a caller's value there.
+  `spatial_apply_distance_attenuation` refuses a NaN first. `emotion_update` stores a NaN
+  target as it did, and the functions that read the state still refuse it: the blend is
+  itself NaN, so the bounds it is held between are not used.
+- **Every program ends with `SYS_EXIT`**, where the tests, the examples and `src/main.cyr`
+  wrote the literal 60, which is `exit` on x86_64 Linux only.
+- **`LICENSE`'s notice says "version 3 of the License only"**, as the manifest and the
+  README always did. It read "or (at your option) any later version". CONTRIBUTING.md now
+  says GPL-3.0-only too.
+
+### Removed
+
+- **`src/f64/` and `scripts/gen-f64.sh`.** cycc's `#inline` copied each argument into a
+  slot of its own, so through 2.3.3 the f64 build compiled a generated copy of the source
+  that spelled each primitive as its builtin. Since cyrius 6.7.23 the primitives cost
+  nothing (ADR-0010, amended): the bench suite runs 23,371 million instructions through
+  them, and 23,373 million with each spelled as its builtin. The bundle is 8,647 lines,
+  from 15,497, and one bundle still serves both formats.
+- **prani's own JSON string escaper**, two internal helpers (`preset_json_add_cstr` and
+  `preset_hex_digit`). It was there because the stdlib's was newer than the consumers'
+  floor. `preset_to_json` calls `str_builder_add_json_cstr` now and writes the same bytes.
+
+### Tests and gates
+
+- **`scripts/check-format.sh`** (CI) keeps the two checks `gen-f64.sh` also made: no f64
+  value in the code both builds compile, and every module listed in `[lib].modules`.
+- **`scripts/check-alloc.sh`** knows the two new helpers and the stdlib's newer
+  allocating calls.
+- **The installer is downloaded, then run**, in both workflows. Piped into `sh`, a failed
+  download left the step green with no toolchain installed.
+- `tests/allocbudget.tcyr` holds a 1 s render to its samples and 12 KB, a bout to its
+  calls and one buffer, a chorus to 48 bytes more than that, and a stream fill to nothing.
+  `tests/allocrefused.tcyr` refuses each allocation of the new helpers, and naad's in the
+  glottal source. `tests/tract.tcyr` compares voiced renders with ones from a new source,
+  and renders into a host's own arena (`alloc_push`). `tests/emotion.tcyr` gives
+  `emotion_update` a NaN target.
+- `tests/hardening.tcyr` gives each of the 14 decoders documents from the lists above, and
+  its own document cut at every byte. It gives both forms of each derived one the values
+  that read differently. `tests/preset.tcyr` reads back names on both sides
+  of what UTF-8 allows.
+- `tests/hardening.tcyr` also holds what a refused length costs. The vec refuses such a
+  count itself now, with the same code, so only the cost shows that `crvoice_vocalize`
+  refused it before it built a tract.
+- Every suite passes in both formats on aarch64 too, under qemu. A consumer built from
+  nothing on cyrius 6.7.23 and on 6.7.24 writes the same bytes, in both formats, and
+  cyrius 6.7.22 refuses to compile it.
+- Of 46 mutants of the changed code, one condition or call each, 44 fail a suite. The
+  other two change nothing: a chorus and a stream's block take their room when they are
+  made, and the zeros that fill them would take it otherwise.
+
+### Docs
+
+- `docs/development/svara-bridge-api.md` is checked against svara 3.15.0 and naad 2.3.6,
+  and lists five svara functions prani calls that it lacked.
+- `docs/architecture/input-ranges.md` lists the two new functions, and says what a JSON
+  document may hold, decoder by decoder.
+- Comments and pages that said a length past one vec's limit ends the process are
+  corrected or dated. That was true until cyrius 6.7.21.
+
+### Performance
+
+Both builds take about half the time they did, and nearly all of that is cyrius's and
+svara's. Over seven alternating rounds the 18 benchmarks run at a median 0.54× of 2.3.3
+in the f64 build (0.46–0.66×) and 0.52× in the f32 build (0.44–0.59×). In instructions,
+the f64 suite went from 44,196 million to 23,850 million when 2.3.3 moved to cyrius
+6.7.24 unchanged, and to 23,371 million with this release's changes. The f32 build runs
+1.014× the f64 build's instructions. Per benchmark: `docs/benchmarks.md`.
+
+`benches/baseline.csv` is still 2.2.1's on cyrius 6.7.18. Its header asks for a re-record
+in a commit of its own, on a quiet host, and `scripts/bench-check.sh` says so until then.
+
 ## [2.3.3] - the specified formant widths
 
 Patch release: every formant renders the width its species specifies, at every rate

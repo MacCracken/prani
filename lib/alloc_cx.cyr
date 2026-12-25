@@ -26,10 +26,18 @@
 # no lock — alloc.cyr's `_alloc_lock_acquire`/`_release` are no-ops without an
 # arch macro anyway.
 
+# The allocation-scope state this alloc() tests (alloc_push; CHANGELOG [6.7.19]). lib/alloc.cyr
+# has already included it, so here it is a no-op unless this file is read on its own.
+include "lib/alloc_scope.cyr"
+
 var _heap_base = 0;       # start of the heap: the guest break alloc_init found (0 until then)
 var _heap_ptr = 0;        # bump pointer
 var _heap_end = 0;        # the guest break: one past the last usable byte
 var _heap_used = 0;       # bytes handed out since the last init/reset
+# alloc_reset() calls that rewound a live heap. A memo kept on this heap compares it to know its
+# block was zeroed and issued again: lib/io.cyr's environment block and lib/niyama.cyr's matcher
+# memos, which the other targets keep in a mapping cx cannot make. CHANGELOG [6.7.19]
+var _cx_heap_resets = 0;
 
 # Maximum single allocation — matches alloc.cyr so a size check written
 # against the Linux arm behaves the same here. The real bound is the guest break.
@@ -94,6 +102,9 @@ fn alloc_init(): i64 {
 fn alloc(size): i64 {
     if (size <= 0) { return 0; }
     if (size > ALLOC_MAX) { return 0; }
+    if (_alloc_scope != 0) {       # an open scope takes it (alloc_push; CHANGELOG [6.7.19])
+        if (_threads_active == 0) { return _alloc_scoped(size); }
+    }
     size = (size + 7) & (0 - 8);
     if (_heap_base == 0) { alloc_init(); }
     if (_heap_ptr + size > _heap_end) {
@@ -112,16 +123,42 @@ fn alloc(size): i64 {
     return ptr;
 }
 
+# Grow the heap block [blk, blk + o8) to n8 bytes where it stands: 1 when it is the TOP block
+# (its end is the bump pointer) and the guest break reaches, or can be moved to, blk + n8; 0 when
+# nothing changed (a refused break leaves the copy to alloc(), which reports the exhaustion). The
+# bytes it gains were never issued since alloc_reset scrubbed the heap, so they read zero.
+# _bump_realloc's in-place path (CHANGELOG [6.7.19]).
+fn _alloc_top_resize(blk, o8, n8): i64 {
+    if (_heap_base == 0) { return 0; }
+    if (blk < _heap_base) { return 0; }
+    if (blk + o8 != _heap_ptr) { return 0; }
+    if (blk + n8 > _heap_end) {
+        if (_cx_heap_grow(blk + n8) == 0) { return 0; }
+    }
+    _heap_ptr = blk + n8;
+    _heap_used = _heap_used + n8 - o8;
+    return 1;
+}
+
 # Batch-free: rewind the bump pointer. Scrubs the reused span first, for the
 # same memory-reuse information-leak reason alloc.cyr's Linux arm does —
 # alloc_reset is the only point this allocator hands an address to a new
 # owner. The break stays where it is. ⚠ Invalidates every pointer it has handed out.
 fn alloc_reset(): i64 {
+    # Under CYRIUS_POISON every listed block dies here and its address is re-issued, as on the
+    # other targets: a poison_alloc block re-issued while still listed was linked twice, a cycle
+    # in the bump list (`poison_forget_all`'s contract says the reset does this itself under the
+    # flag). CHANGELOG [6.7.19]
+    #ifdef CYRIUS_POISON
+    poison_forget_all();
+    #endif
     if (_heap_base == 0) { return 0; }
     var span = _heap_ptr - _heap_base;
     if (span > 0) { _alloc_zero(_heap_base, span); }
     _heap_ptr = _heap_base;
     _heap_used = 0;
+    _arena_spare_drop();     # lib/alloc.cyr: the spare chunks sit in what this re-issues
+    _cx_heap_resets = _cx_heap_resets + 1;
     return 0;
 }
 

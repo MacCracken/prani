@@ -114,10 +114,13 @@ fn fmt_hex(n: i64): i64 {
     return 0;
 }
 
-# Print hex with 0x prefix
+# Print hex with 0x prefix — one write: fmt_hex_buf's <= 17 bytes after the "0x". CHANGELOG [6.7.22]
 fn fmt_hex0x(n: i64): i64 {
-    syscall(1, 1, "0x", 2);
-    fmt_hex(n);
+    var buf[24];
+    store8(&buf, 48);
+    store8(&buf + 1, 120);
+    var len = fmt_hex_buf(n, &buf + 2);
+    syscall(1, 1, &buf, len + 2);
     return 0;
 }
 
@@ -128,9 +131,15 @@ fn fmt_bool(b): i64 {
     return 0;
 }
 
-# Print N spaces
+# Print N spaces, 64 to a write (it was a write per space). CHANGELOG [6.7.22]
 fn fmt_pad(n): i64 {
-    while (n > 0) { syscall(1, 1, " ", 1); n = n - 1; }
+    var sp = "                                                                ";
+    while (n > 0) {
+        var k = n;
+        if (k > 64) { k = 64; }
+        syscall(1, 1, sp, k);
+        n = n - k;
+    }
     return 0;
 }
 
@@ -145,35 +154,58 @@ fn fmt_byte(b): i64 {
     return 0;
 }
 
+# The decimal digits of m <= 0, 1 to 19 (0 has one). It takes the value negated because every i64,
+# i64::MIN included, has a negative form; compares only, the short numbers first.
+# CHANGELOG [6.7.22]
+fn _fmt_dec_len(m): i64 {
+    if (m > -100) { if (m > -10) { return 1; } return 2; }
+    if (m > -10000) { if (m > -1000) { return 3; } return 4; }
+    if (m > -1000000) { if (m > -100000) { return 5; } return 6; }
+    if (m > -100000000) { if (m > -10000000) { return 7; } return 8; }
+    if (m > -10000000000) { if (m > -1000000000) { return 9; } return 10; }
+    if (m > -1000000000000) { if (m > -100000000000) { return 11; } return 12; }
+    if (m > -100000000000000) { if (m > -10000000000000) { return 13; } return 14; }
+    if (m > -10000000000000000) { if (m > -1000000000000000) { return 15; } return 16; }
+    if (m > -1000000000000000000) { if (m > -100000000000000000) { return 17; } return 18; }
+    return 19;
+}
+
 # Convert integer to string in buffer, return length.
 # Writes EXACTLY len + 1 bytes at buf (the digits and a NUL) — at most 21 (sign + 19 digits
 # + NUL). ⛔ CYRIUS-2026-0028: the digits used to be built in place from buf+23 downward and then
 # shifted, so every call wrote 24 bytes whatever the number's length, overrunning any
 # `buf + pos` caller with less room — fmt_float_buf inside fmt_float's own stack buffer,
-# and heap callers such as `alloc(32) + 10`. The scratch is a local now (the fmt_hex_buf
-# shape). CHANGELOG [6.6.18]
+# and heap callers such as `alloc(32) + 10`. CHANGELOG [6.6.18]
+#
+# The length is known first, so the digits go straight to their place, two a divide: a digit
+# each took two divides (n % 10, n / 10) and a copy out of a scratch. CHANGELOG [6.7.22]
 fn fmt_int_buf(n, buf): i64 {
-    var bi = 23;
-    var neg: i64 = 0;
-    var tmp[24];
-    # i64::MIN: see fmt_int above. This is the site the filing was written against —
-    # `str_from_int(i64::MIN)` was the one-character string "-", and bayan then
-    # serialised `{"n":-}`, which is not JSON, with no error raised at any layer.
-    # 24-byte scratch still suffices: 19 digits + sign.
-    if (n < 0) { neg = 1; }
-    if (n == 0) { store8(&tmp + bi, 48); bi = bi - 1; }
-    while (n != 0) {
-        var d = n % 10;
-        if (d < 0) { d = 0 - d; }
-        store8(&tmp + bi, 48 + d); bi = bi - 1; n = n / 10;
+    # m is -|n|, never |n|: `0 - n` is a NO-OP at i64::MIN (see fmt_int above). This is the site
+    # that filing was written against — `str_from_int(i64::MIN)` was the one-character string
+    # "-", and bayan then serialised `{"n":-}`, which is not JSON, with no error at any layer.
+    var m = 0 - n;
+    var len = 0;
+    if (n < 0) { store8(buf, 45); len = 1; m = n; }
+    len = len + _fmt_dec_len(m);
+    var p = buf + len;
+    store8(p, 0);
+    while (m <= -100) {
+        var q = m / 100;
+        var two = q * 100 - m;              # the last two digits, 0 .. 99
+        var tens = (two * 103) >> 10;       # two / 10, exact up to 178
+        p = p - 2;
+        store8(p, 48 + tens);
+        store8(p + 1, 48 + two - tens * 10);
+        m = q;
     }
-    if (neg == 1) { store8(&tmp + bi, 45); bi = bi - 1; }
-    var len = 23 - bi;
-    var src = bi + 1;
-    for (var si = 0; si < len; si = si + 1) {
-        store8(buf + si, load8(&tmp + src + si));
+    m = 0 - m;                              # 0 .. 99
+    if (m >= 10) {
+        var hi = (m * 103) >> 10;
+        store8(p - 2, 48 + hi);
+        store8(p - 1, 48 + m - hi * 10);
+    } else {
+        store8(p - 1, 48 + m);
     }
-    store8(buf + len, 0);
     return len;
 }
 
@@ -385,11 +417,56 @@ fn _fmt_float_big(bits, buf, decimals, neg): i64 {
     return pos + fmt_int_buf(ex, buf + pos);
 }
 
-# Format f64 to buffer as "integer.fraction" with given decimal places.
+# The fraction of val times `scale`, rounded half to even on val's exact value: an integer, 0 .. scale.
+# val is 0 <= val < 2^63 and `whole` its integer part; scale is 10^d, d <= 18. The fraction is m / 2^s
+# with m < 2^53, so m * scale is below 2^113 and 128 bits (hi:lo) hold it whole. Scaling in binary64
+# rounds once before the rounding that is asked for: 0.15 * 10 is 1.5 there. CHANGELOG [6.7.23]
+fn _fmt_frac_exact(val, whole, scale): i64 {
+    var be = (val >> 52) & 0x7FF;
+    var m = val & 0x000FFFFFFFFFFFFF;
+    var s = 1074;
+    if (be != 0) { m = m | 0x0010000000000000; s = 1075 - be; }
+    if (s <= 0) { return 0; }                   # a whole number
+    if (s >= 128) { return 0; }                 # below 2^113 / 2^128: far under a half
+    if (s < 53) { m = m & ((1 << s) - 1); }
+    var hi = mulh64(m, scale);
+    var lo = m * scale;
+    var q = 0;                                  # the product's bits from 2^s up,
+    var half = 0;                               # the bit below them,
+    var rest = 0;                               # and whether anything is below that
+    if (s > 64) {
+        var t = s - 64;
+        q = hi >> t;
+        half = (hi >> (t - 1)) & 1;
+        rest = (hi & ((1 << (t - 1)) - 1)) | lo;
+    } elif (s == 64) {
+        q = hi;
+        half = (lo >> 63) & 1;
+        rest = lo & 0x7FFFFFFFFFFFFFFF;
+    } else {
+        q = (hi << (64 - s)) | (lo >> s);
+        half = (lo >> (s - 1)) & 1;
+        rest = lo & ((1 << (s - 1)) - 1);
+    }
+    if (half == 0) { return q; }
+    if (rest != 0) { return q + 1; }
+    # A tie goes to the even last digit: q's, or with no decimals (scale 1, the only odd one) whole's.
+    return q + ((q | (whole & scale)) & 1);
+}
+
+# Format f64 to buffer as "integer.fraction" with given decimal places: val's exact value rounded
+# half to even, the digits of C's `%.*f` and Rust's `{:.N}`. The fraction was scaled in binary64
+# through 6.7.22, which printed 0.15 at 1 decimal as 0.2 and 0.45 as 0.4. CHANGELOG [6.7.23]
 # Returns number of bytes written. Touches at most max(43, decimals + 24) bytes at buf:
 # sign + 20 integer chars + '.' + the fraction field (at most 18 computed digits and the
 # NUL; past 18 decimals, '0' padding). |val| >= 1e20 prints in the shorter exponent form
 # `d.ddd…e+N` instead (see _fmt_float_big).
+#
+# The LAYOUT is not Rust's `{:.N}` (lib/float_text.cyr's fmt_float_fixed_buf). The four differences:
+#   - there is always a point and a digit after it: 2.5 at 0 decimals (or fewer) is `2.0`, not `2`;
+#   - |val| >= 1e20 is `1.0e+20`, not every integer digit;
+#   - digits past the 18th decimal are '0': 0.1 at 20 is `0.10000000000000000600`;
+#   - a NaN prints its sign bit, `nan` or `-nan` (x86's 0.0 / 0.0 has it set), not `NaN`.
 fn fmt_float_buf(val, buf, decimals): i64 {
     var neg = 0;
     # Check sign bit
@@ -416,7 +493,7 @@ fn fmt_float_buf(val, buf, decimals): i64 {
     # |val| >= 2^63: f64_to below would saturate (and the carry wrap negative).
     if (((val >> 52) & 0x7FF) >= 1086) { return _fmt_float_big(val, buf, decimals, neg); }
     var whole = f64_to(f64_floor(val));
-    # Fractional part: multiply by 10^decimals, round, format as int.
+    # Fractional part: times 10^decimals, rounded, formatted as an int.
     #
     # ⛔ v6.5.30 — THE CARRY. This is computed BEFORE the integer part is emitted, and that
     # ordering is the fix, not a tidy-up. When the rounded fraction reaches a full unit
@@ -432,26 +509,16 @@ fn fmt_float_buf(val, buf, decimals): i64 {
     # is exactly where near-integers cluster (an identity matrix, a residual, a unit vector).
     # At most 18 fraction digits are COMPUTED: 10^19 overflows i64, so a wider `decimals` used
     # to print wrong digits (`3.5` at 20 decimals) and, once 10^decimals wrapped to 0 (64
-    # decimals), divided by zero below — SIGFPE. An f64 carries ~17 significant digits, so
-    # every digit past the 18th is '0', written as padding at the end. CHANGELOG [6.6.18]
+    # decimals), divided by zero below — SIGFPE. Every digit past the 18th is '0', written as
+    # padding at the end. CHANGELOG [6.6.18]
     var fd = decimals;
     if (fd > 18) { fd = 18; }
-    var scale = f64_from(1);
     var scale_i = 1;
     var di = 0;
-    while (di < fd) {
-        scale = f64_mul(scale, f64_from(10));
-        scale_i = scale_i * 10;
-        di = di + 1;
-    }
-    var frac = f64_to(f64_round(f64_mul(f64_sub(val, f64_from(whole)), scale)));
-    if (frac < 0) { frac = 0 - frac; }
-    # Apply the carry. `>=` rather than `==`: f64_round on a value a hair above the unit can
-    # land beyond it, and a fraction field can never legitimately reach 10^decimals.
-    if (frac >= scale_i) {
-        whole = whole + (frac / scale_i);
-        frac = frac - ((frac / scale_i) * scale_i);
-    }
+    while (di < fd) { scale_i = scale_i * 10; di = di + 1; }
+    var frac = _fmt_frac_exact(val, whole, scale_i);
+    # Apply the carry: a fraction below 1 rounds to at most the full unit.
+    if (frac == scale_i) { whole = whole + 1; frac = 0; }
     var pos = 0;
     if (neg == 1) { store8(buf, 45); pos = 1; }
     pos = pos + fmt_int_buf(whole, buf + pos);
@@ -477,15 +544,18 @@ fn fmt_float_buf(val, buf, decimals): i64 {
 # CYRIUS-2026-0028: `buf` was 32 bytes, short of fmt_float_buf's worst case (see its header) — sign,
 # a 20-char integer field, '.', and the fraction field.
 # At most 18 decimals are formatted into the buffer (43 bytes at worst); any wider field is
-# the same '0' padding fmt_float_buf would write, sent in pieces — no heap, any `decimals`.
-# In the exponent form (|val| >= 1e20) that padding belongs to the mantissa, BEFORE the
-# `e+N`: the head is written, then the zeros, then the exponent. CHANGELOG [6.6.20]
+# the same '0' padding fmt_float_buf would write — no heap, any `decimals`. In the exponent form
+# (|val| >= 1e20) that padding belongs to the mantissa, BEFORE the `e+N`. CHANGELOG [6.6.20]
+# A field of at most 256 bytes is ONE write (head, zeros and exponent each took their own, so
+# another writer could split a number); a wider one is sent in those pieces. CHANGELOG [6.7.22]
 fn fmt_float(val, decimals): i64 {
-    var buf[64];
+    var buf[256];
     var d = decimals;
     if (d > 18) { d = 18; }
     var len = fmt_float_buf(val, &buf, d);
-    if (((val >> 52) & 0x7FF) == 0x7FF) {                 # inf / nan: no fraction field
+    var rest = decimals - d;
+    if (((val >> 52) & 0x7FF) == 0x7FF) { rest = 0; }     # inf / nan: no fraction field
+    if (rest <= 0) {
         syscall(1, 1, &buf, len);
         return 0;
     }
@@ -494,12 +564,17 @@ fn fmt_float(val, decimals): i64 {
         if (load8(&buf + ep) == 101) { break; }
         ep = ep + 1;
     }
+    if (rest <= 256 - len) {
+        memmove(&buf + ep + rest, &buf + ep, len - ep);
+        memset(&buf + ep, 48, rest);
+        syscall(1, 1, &buf, len + rest);
+        return 0;
+    }
     syscall(1, 1, &buf, ep);
-    var zeros = "00000000000000000000000000000000";
-    var rest = decimals - d;
+    var zeros = "0000000000000000000000000000000000000000000000000000000000000000";
     while (rest > 0) {
         var n = rest;
-        if (n > 32) { n = 32; }
+        if (n > 64) { n = 64; }
         syscall(1, 1, zeros, n);
         rest = rest - n;
     }

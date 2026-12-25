@@ -12,20 +12,27 @@
 # can do neither, so it accepts discontiguity.) Mirrors the lib/alloc.cyr
 # surface: alloc_init / alloc / alloc_reset / alloc_used.
 
+# The allocation-scope state this alloc() tests (alloc_push; CHANGELOG [6.7.19]). lib/alloc.cyr
+# has already included it, so here it is a no-op unless this file is read on its own.
+include "lib/alloc_scope.cyr"
+
 var _heap_base = 0;        # current chunk base
 var _heap_ptr = 0;         # bump pointer within the current chunk
 var _heap_end = 0;         # current chunk end (base + chunk size)
 var _heap_first_base = 0;  # first chunk base (alloc_reset rewind target)
 var _heap_first_end = 0;   # first chunk end
 var _heap_used = 0;        # total bytes handed out since last init/reset
+# alloc_reset() calls. A stdlib memo kept on this heap compares it to know its block was zeroed and
+# issued again: lib/niyama.cyr's matcher memos, which the mapping targets keep in a private mapping
+# agnos's cyr_mmap cannot make. CHANGELOG [6.7.19]
+var _agnos_heap_resets = 0;
 
 # agnos mmap granularity: 2 MB.
 var AGNOS_CHUNK = 0x200000;
 
-# the alloc_agnos size-guard hardening item (v6.1.38): max single allocation (256 MB), mirroring the Linux/Windows/
-# macOS peers (alloc.cyr/alloc_windows.cyr/alloc_macos.cyr all = 0x10000000).
-# Defined here because this peer is compiled standalone for CYRIUS_TARGET_AGNOS —
-# the alloc.cyr ALLOC_MAX is inside the CYRIUS_TARGET_LINUX block, out of scope.
+# The max single allocation (v6.1.38), the same value as every peer's (alloc.cyr, alloc_windows.cyr,
+# alloc_macos.cyr, alloc_cx.cyr). Defined here because alloc.cyr's ALLOC_MAX sits inside its
+# CYRIUS_TARGET_LINUX block, which an agnos build does not compile.
 var ALLOC_MAX = 0x80000000;   # 2 GiB (v6.4.51: was 256 MiB; output_buf now allocs 1 GiB off-heap)
 
 # Round `n` up to the next 2 MB multiple (agnos mmap granularity).
@@ -72,6 +79,9 @@ fn alloc(size): i64 {
     # shared state) so it's validated outside the lock; bad calls never contend.
     if (size <= 0) { return 0; }
     if (size > ALLOC_MAX) { return 0; }
+    if (_alloc_scope != 0) {       # an open scope takes it (alloc_push; CHANGELOG [6.7.19])
+        if (_threads_active == 0) { return _alloc_scoped(size); }
+    }
     var asz = (size + 7) & (0 - 8);   # local — outside the v6.0.64 lock
     # --- critical section (shared chunk state + _agnos_new_chunk) ---
     _alloc_lock_acquire();
@@ -86,10 +96,33 @@ fn alloc(size): i64 {
     return p;
 }
 
+# Grow the heap block [blk, blk + o8) to n8 bytes where it stands: 1 when it is the current
+# chunk's top block and the chunk has room, 0 when nothing changed. The bytes it gains are the
+# chunk's never-issued tail (mmap zero-fills; alloc_reset scrubs). lib/alloc.cyr's Linux twin
+# says the same; _bump_realloc's in-place path (CHANGELOG [6.7.19]).
+fn _alloc_top_resize(blk, o8, n8): i64 {
+    _alloc_lock_acquire();
+    if (_heap_base == 0) { _alloc_lock_release(); return 0; }
+    if (blk < _heap_base) { _alloc_lock_release(); return 0; }
+    if (blk + o8 != _heap_ptr) { _alloc_lock_release(); return 0; }
+    if (blk + n8 > _heap_end) { _alloc_lock_release(); return 0; }
+    _heap_ptr = blk + n8;
+    _heap_used = _heap_used + n8 - o8;
+    _alloc_lock_release();
+    return 1;
+}
+
 # Batch-free: rewind to the first chunk. Later chunks stay mapped (and are
 # re-grown by fresh mmaps if needed again — agnos reclaims all at exit), so
 # this is a cheap reuse of the first chunk, not a full munmap sweep.
 fn alloc_reset(): i64 {
+    # Under CYRIUS_POISON every listed block dies here and its address is re-issued, as on the
+    # other targets: a poison_alloc block re-issued while still listed was linked twice, a cycle
+    # in the bump list (`poison_forget_all`'s contract says the reset does this itself under the
+    # flag). CHANGELOG [6.7.19]
+    #ifdef CYRIUS_POISON
+    poison_forget_all();
+    #endif
     _alloc_lock_acquire();
     # Scrub the reused span of the FIRST chunk before rewinding, so a later
     # alloc() can't read the prior occupant's bytes (memory-reuse info-leak,
@@ -104,6 +137,8 @@ fn alloc_reset(): i64 {
     _heap_ptr = _heap_first_base;
     _heap_end = _heap_first_end;
     _heap_used = 0;
+    _arena_spare_drop();     # lib/alloc.cyr: the spare chunks sit in what this re-issues
+    _agnos_heap_resets = _agnos_heap_resets + 1;
     _alloc_lock_release();
     return 0;
 }

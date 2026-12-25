@@ -6,33 +6,31 @@
 # manifest's [build] (or passes -D PRANI_F32), and every prani value -- a sample,
 # a sample rate, a valence, a JSON field -- is then an f32, its binary32 bits in
 # the low 32 bits of the word with the high 32 clear (the form f32_from / f32_to
-# and ganita's f32 tier use). Without the define nothing changes: a real is an f64,
-# and the f64 build is the same arithmetic 2.2.1 did, operation for operation.
+# and ganita's f32 tier use). Without the define a real is an f64.
 #
 # WHY A PRIMITIVE LAYER. Cyrius has no type alias, and a function-like macro is
 # refused in an included file, so one source cannot be written once and typed twice.
 # What it can do is call through names whose bodies the format picks. Each
-# primitive below is one expression, so `#inline` copies it into the caller: in the
-# f32 build pr_mul is one `mulss` on typed f32 operands, not a call and not a
-# widen-compute-narrow. ⚠ An `#inline` body with a `var` or an `if`, or a fn of more
-# than two parameters, is not inlined (the compiler says so), which is why pr_clamp,
-# pr_min and pr_max are ordinary functions in both formats, as f64_clamp, f64_min
-# and f64_max already were.
+# primitive below is one expression or a few branches, so `#inline` puts it in the
+# caller: in the f32 build pr_mul is one `mulss` on typed f32 operands, not a call and
+# not a widen-compute-narrow, and in the f64 build it is the f64_mul builtin itself.
 #
-# THE f64 BUILD DOES NOT COMPILE THROUGH THESE. cycc 6.7.18 copies each argument of
-# an `#inline` replay into a slot of its own, and through these wrappers the f64
-# build measured 1.09x 2.2.1 (emotion_evaluate 1.30x). So the library's f64 build is
-# src/f64/, which scripts/gen-f64.sh writes with each primitive spelled as the
-# builtin it stands for. The f64 definitions below are for code outside the library
-# that writes over the primitives: the tests, the examples, a consumer.
+# THE PRIMITIVES COST NOTHING. Since cyrius 6.7.23 an `#inline` replay reads its
+# arguments in place. On 6.7.24 the bench suite runs 23,371 million instructions
+# through these wrappers and 23,373 million with every primitive spelled as its
+# builtin. On cyrius 6.7.18, which copied each argument into a slot of its own, the
+# wrappers cost the f64 build 1.09x, so from 2.3.0 to 2.3.3 the f64 build compiled a
+# generated copy of the source instead (ADR-0010).
 #
-# ⚠ WRITE A COMPARE AS A BARE TRUTH VALUE: `if (pr_lt(a, b))`. cycc 6.7.18 fuses
-# that into the branch, but not `pr_lt(a, b) == 1` or `== 0` after an inline replay:
-# measured on a clamp loop, `== 1` / `== 0` cost 11.4 ns a step, the bare form 5.7,
-# against 5.8 for f64_lt itself. A NEGATED compare stays `== 0`, never `!`: cycc
-# 6.7.2 miscompiles `!` on a float builtin's result (a fresh emotion read as out of
-# range, and a render failed), and the f64 build compiles to f64_ge(..) there. Keep
-# a negated compare off the per-sample path, where its cost does not matter.
+# A compare may be written bare, `if (pr_lt(a, b))`, or tested with `== 1`, `== 0` or
+# `!`: on 6.7.24 a clamp loop costs the same number of instructions in each form, to
+# within 1 %, and as many as the builtin compare. The `!` was kept out through 2.3.3
+# for cyrius 6.7.2, then the oldest a consumer could use, which miscompiled it on a
+# float compare's result; 6.7.23, the oldest now, does not.
+#
+# The f32 primitives return i64, the word that holds the f32's bits. A fn may return
+# `f32` since cyrius 6.7.23; that form was tried here and ran up to 7 % more
+# instructions than this one.
 #
 # ACCURACY, NOT A COPY OF THE RUST. The f32 build is measured against the f64 build,
 # which is the reference it must stay close to. So where f32 has a choice, it takes
@@ -48,9 +46,10 @@
 # into them through pr_to64 (an f32 widens exactly) and comes back through pr_of64
 # (an f64 rounds to the nearest f32). In the f64 build both are the identity.
 #
-# NaN: every comparison is false against a NaN in both formats (probed on cycc
-# 6.7.18: lt, le, gt, ge, eq all 0 for an f32 NaN), so pr_clamp passes a NaN through
-# exactly as f64_clamp does, and the guards in error.cyr behave the same in both.
+# NaN: every comparison is false against a NaN in both formats (tests/real.tcyr), so
+# pr_clamp passes a NaN through exactly as f64_clamp does, and the guards in error.cyr
+# behave the same in both. pr_min and pr_max ignore a NaN on either side, which is the
+# stdlib's rule since cyrius 6.7.21; before it, a NaN as `b` came back.
 
 #ifdef PRANI_F32
 
@@ -158,22 +157,28 @@ fn pr_sinw(w64, t64): i64 { return f32_from(f64_sin(f64_mul(w64, t64))); }
 
 # x bounded to [lo, hi]; a NaN x passes through (every compare is false), as
 # f64_clamp. Typed operands: the compares branch directly.
+#inline
 fn pr_clamp(x: f32, lo: f32, hi: f32): i64 {
     if (x < lo) { return lo; }
     if (x > hi) { return hi; }
     return x;
 }
 
-# The smaller of a and b (b when either is NaN, as f64_min).
+# The smaller of a and b; a NaN on either side is ignored, as f64_min does. b == b is
+# false for a NaN alone.
+#inline
 fn pr_min(a: f32, b: f32): i64 {
     if (a < b) { return a; }
-    return b;
+    if (b == b) { return b; }
+    return a;
 }
 
-# The larger of a and b (b when either is NaN, as f64_max).
+# The larger of a and b; a NaN on either side is ignored, as f64_max does.
+#inline
 fn pr_max(a: f32, b: f32): i64 {
     if (a > b) { return a; }
-    return b;
+    if (b == b) { return b; }
+    return a;
 }
 
 #else
@@ -256,26 +261,29 @@ fn pr_of64(a): i64 { return a; }
 #inline
 fn pr_of64_tz(a): i64 { return a; }
 
-# x bounded to [lo, hi]: f64_clamp's own body. It calls the builtins, not the
-# wrappers above, because cycc 6.7.18 does not fuse a replayed #inline compare
-# followed by `== 1` into its branch: through pr_lt this clamp measured 2x
-# f64_clamp, and with the builtins it measures the same.
+# x bounded to [lo, hi]; a NaN x passes through, as f64_clamp.
+#inline
 fn pr_clamp(x, lo, hi): i64 {
-    if (f64_lt(x, lo) == 1) { return lo; }
-    if (f64_gt(x, hi) == 1) { return hi; }
+    if (f64_lt(x, lo)) { return lo; }
+    if (f64_gt(x, hi)) { return hi; }
     return x;
 }
 
-# The smaller of a and b: f64_min's body.
+# The smaller of a and b; a NaN on either side is ignored, as f64_min does. b == b is
+# false for a NaN alone.
+#inline
 fn pr_min(a, b): i64 {
-    if (f64_lt(a, b) == 1) { return a; }
-    return b;
+    if (f64_lt(a, b)) { return a; }
+    if (f64_eq(b, b)) { return b; }
+    return a;
 }
 
-# The larger of a and b: f64_max's body.
+# The larger of a and b; a NaN on either side is ignored, as f64_max does.
+#inline
 fn pr_max(a, b): i64 {
-    if (f64_gt(a, b) == 1) { return a; }
-    return b;
+    if (f64_gt(a, b)) { return a; }
+    if (f64_eq(b, b)) { return b; }
+    return a;
 }
 
 #endif

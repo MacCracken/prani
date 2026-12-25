@@ -131,6 +131,33 @@ fn _alloc_lock_release(): i64 {
     return 0;
 }
 
+# FORK. fork copies only the calling thread, so a lock another thread holds at that moment
+# stays held in the child for good, and the child's first alloc() spins for ever. Take the
+# locks before the fork and release them after it, on BOTH sides: in the child the forking
+# thread is the only thread, so it may release what it took. Without threads (`_threads_active`
+# 0) both are no-ops. A program that includes lib/freelist.cyr calls `fork_safe()` or
+# `fl_fork_prepare()` instead: those take these locks too, so calling both pairs self-deadlocks.
+# CHANGELOG [6.7.19]
+
+# Take the locks alloc() uses (the poison core's too, under CYRIUS_POISON) before a fork
+# made by hand. Pair it with alloc_fork_release() on both sides of the fork. Returns 0.
+fn alloc_fork_prepare(): i64 {
+    #ifdef CYRIUS_POISON
+    _poison_lock_acquire();
+    #endif
+    _alloc_lock_acquire();
+    return 0;
+}
+
+# Release what alloc_fork_prepare() took, in the parent and in the child alike. Returns 0.
+fn alloc_fork_release(): i64 {
+    _alloc_lock_release();
+    #ifdef CYRIUS_POISON
+    _poison_lock_release();
+    #endif
+    return 0;
+}
+
 # Zero `n` bytes at `base`. Used only by alloc_reset() to scrub the reclaimed
 # span before the allocator hands those addresses to a new owner — closing the
 # memory-reuse information-leak (CVE-2026-34988 / CVE-2022-39393 class; filed
@@ -145,6 +172,11 @@ fn _alloc_zero(base, n): i64 {
     while (i < n) { store8(base + i, 0); i = i + 1; }
     return 0;
 }
+
+# ALLOCATION SCOPES: the state every backend's alloc() tests (`_alloc_scope`) is declared in
+# lib/alloc_scope.cyr, which each backend includes too; alloc_push / alloc_pop are below, beside
+# alloc_via. CHANGELOG [6.7.19]
+include "lib/alloc_scope.cyr"
 
 #ifdef CYRIUS_TARGET_WIN
 include "lib/alloc_windows.cyr"
@@ -223,7 +255,7 @@ var _LINUX_CHUNK = 0x10000000;
 #      every later chunk, and the heap grows 16 MB at a time from there.
 # CHANGELOG [6.6.8]
 var _LINUX_CHUNK_SMALL = 0x1000000;
-var _linux_grain = 0;       # 0 = not yet chosen (→ _LINUX_CHUNK); lowered on refusal
+var _linux_grain = 0;       # 0 = none chosen so far (→ _LINUX_CHUNK); lowered on refusal
 var _LINUX_MAP_NORESERVE = 0x4000;
 
 # Linux mmap flags for an anonymous private mapping: MAP_PRIVATE (0x2) |
@@ -310,6 +342,9 @@ fn alloc(size): i64 {
     # validated OUTSIDE the lock so bad calls never contend.
     if (size <= 0) { return 0; }
     if (size > ALLOC_MAX) { return 0; }
+    if (_alloc_scope != 0) {       # an open scope takes it (alloc_push; CHANGELOG [6.7.19])
+        if (_threads_active == 0) { return _alloc_scoped(size); }
+    }
     #ifdef CYRIUS_POISON
     var pz_req = size;
     size = size + _POISON_HDR + _POISON_RZ + _POISON_RZ;
@@ -336,6 +371,22 @@ fn alloc(size): i64 {
     return _poison_arm_alloc(ptr, pz_req, 1);                    # armed + published outside the lock
     #endif
     return ptr;
+}
+
+# Grow the heap block [blk, blk + o8) to n8 bytes where it stands: 1 when it is the current
+# chunk's TOP block (its end is the bump pointer) and the chunk has room, 0 when nothing changed.
+# The bytes it gains were never issued since the chunk was mapped or alloc_reset scrubbed it, so
+# they read zero, as a fresh block's do. _bump_realloc's in-place path (CHANGELOG [6.7.19]).
+fn _alloc_top_resize(blk, o8, n8): i64 {
+    _alloc_lock_acquire();
+    if (_heap_base == 0) { _alloc_lock_release(); return 0; }
+    if (blk < _heap_base) { _alloc_lock_release(); return 0; }
+    if (blk + o8 != _heap_ptr) { _alloc_lock_release(); return 0; }
+    if (blk + n8 > _heap_end) { _alloc_lock_release(); return 0; }
+    _heap_ptr = blk + n8;
+    _heap_used = _heap_used + n8 - o8;
+    _alloc_lock_release();
+    return 1;
 }
 
 # Batch-free: rewind to the first chunk. Later chunks stay mapped (re-bumped by
@@ -374,6 +425,7 @@ fn alloc_reset(): i64 {
     _heap_ptr = _heap_first_base;
     _heap_end = _heap_first_end;
     _heap_used = 0;
+    _arena_spare_drop();
     #ifdef CYRIUS_POISON
     _poison_hidden = 0;
     #endif
@@ -415,11 +467,12 @@ fn alloc_used(): i64 {
 #   arena_reset(a);                   # frees p1 and p2, not global allocs
 #   arena_free(a);                    # invalidates arena (further allocs fail)
 #
-# Memory semantics: arena_free invalidates the arena handle but does NOT
-# return the backing buffer to the global heap (global is a bump allocator
-# with no individual free — backing memory is reclaimed at process exit
-# or global alloc_reset). A future variant could be mmap-backed for true
-# OS-level reclamation; see CHANGELOG [5.11.14] for the scope discussion.
+# Memory semantics: arena_free invalidates the arena handle and gives its
+# chunks to the next arenas that need one of the same capacity (6.7.22),
+# so a loop of arena_new / arena_free stays flat; a pointer into a freed
+# arena may then read another arena's bytes. The heap itself keeps them (a
+# bump allocator has no individual free): they go back at process exit or
+# global alloc_reset.
 #
 # Layout (v6.5.9): { base, ptr, end, policy, first_chunk, cur_chunk, chunk_size }
 # = 56 bytes. It was { base, ptr, end } = 24 until the growable arena below.
@@ -463,26 +516,125 @@ fn alloc_used(): i64 {
 # request loop settles at its true high-water mark and stops allocating entirely.
 # Freeing them would mean re-allocating them every cycle.
 #
+# ⛔ SO A NEW CHUNK MUST BE ONE A LATER, LARGER REQUEST CAN RE-USE. A full chunk moves
+# to the FIRST chunk ahead with room for the request (smaller ones are skipped for this
+# cycle only); only when none has room is a chunk APPENDED at the tail, sized the chunk
+# size doubled until the request fits. A request a little larger than the last then
+# finds the chunk the last one made, and a rising need adds one chunk per power of two,
+# so what the chain keeps is bounded by the largest request, not by the request count.
+# (Sized to exactly the request and linked after the full chunk, every slightly larger
+# request kept a new chunk for good — a client-driven leak. CHANGELOG [6.7.19])
+#
 # Layout: { base, ptr, end, policy, first_chunk, cur_chunk, chunk_size } = 56 bytes.
 # base/end mirror the CURRENT chunk so the hot path stays two loads. Chunk header is
-# { next, cap } followed by its data.
+# { next, cap } followed by its data. Bit 62 of chunk_size says that every chunk came from the
+# global heap, so arena_free may hand them on (6.7.22); read the size through _arena_chunk_size.
 var ARENA_FULL_NULL = 0;
 var ARENA_FULL_GROW = 1;
 var ARENA_FULL_SPILL = 2;
 var ARENA_FULL_ABORT = 3;
 
+# ── 6.7.22: arena_free GIVES THE CHUNKS BACK ──
+#
+# arena_free zeroed the header and left the chunks on the heap, so every arena a library made and
+# freed stayed for good: 65,648 bytes a cycle for a 64 KB one (sandhi's serve loops kept their own
+# list of idle arenas because of it). The chunks now go on the spare lists (lib/alloc_scope.cyr)
+# and arena_new / _arena_grow take one before they call alloc().
+#   - EXACT capacity only: a fixed arena must refuse at the byte it always refused at.
+#   - ZEROED when taken: a new arena's memory has always read zero.
+#   - Only chunks that came from the global heap. One an alloc_push scope served dies with that
+#     scope's reset, so an arena that holds one gives nothing back, and no scope is handed a spare.
+#   - Not a mapping per arena: a program that drops its arenas with alloc_reset() alone is flat
+#     today and would leak one per cycle.
+# The 56-byte header stays allocated: a later arena_alloc on the handle must still read it and
+# refuse. CHANGELOG [6.7.22]
+
+# The spare list (its head's address) for chunks of `cap` data bytes.
+fn _arena_spare_list(cap): i64 {
+    return &_arena_spare + (((cap * 0x9E3779B1) >> 26) & 63) * 8;
+}
+
+# Take a spare chunk of exactly `cap` data bytes off its list, zeroed, or 0 when there is none.
+fn _arena_spare_take(cap): i64 {
+    var link = _arena_spare_list(cap);
+    _alloc_lock_acquire();
+    var ch = load64(link);
+    while (ch != 0) {
+        if (load64(ch + 8) == cap) {
+            store64(link, load64(ch));
+            _alloc_lock_release();
+            _alloc_zero(ch + 16, cap);
+            return ch;
+        }
+        link = ch;
+        ch = load64(ch);
+    }
+    _alloc_lock_release();
+    return 0;
+}
+
+# Put the chain of chunks starting at `ch` on the spare lists.
+fn _arena_spare_give(ch): i64 {
+    _alloc_lock_acquire();
+    while (ch != 0) {
+        var nx = load64(ch);
+        var head = _arena_spare_list(load64(ch + 8));
+        store64(ch, load64(head));
+        store64(head, ch);
+        ch = nx;
+    }
+    _alloc_lock_release();
+    return 0;
+}
+
+# Forget every spare chunk: alloc_reset() is about to re-issue the heap they sit in. Each
+# backend's alloc_reset calls it with _alloc_lock held.
+fn _arena_spare_drop(): i64 {
+    var i = 0;
+    while (i < 64) { store64(&_arena_spare + i * 8, 0); i = i + 1; }
+    return 0;
+}
+
+# A chunk of `cap` data bytes, its header { 0, cap } written: a spare one, or a new one from
+# alloc(). 0 when alloc() refuses. lib/poison.cyr's _poison_arena_new takes its chunk here too.
+fn _arena_chunk_new(cap): i64 {
+    var ch = 0;
+    if (_alloc_routes() == 0) { ch = _arena_spare_take(cap); }
+    if (ch == 0) {
+        ch = alloc(cap + 16);
+        if (ch == 0) { return 0; }
+    }
+    store64(ch, 0);
+    store64(ch + 8, cap);
+    return ch;
+}
+
+# The chunk-size word of an arena whose first chunk was just taken: bit 62 set when that chunk
+# came from the global heap, not from an open scope.
+fn _arena_size_word(cap): i64 {
+    if (_alloc_routes() == 1) { return cap; }
+    return cap | (1 << 62);
+}
+
+# The arena's chunk size, without the ownership bit.
+fn _arena_chunk_size(a): i64 {
+    return (load64(a + 48) << 2) >> 2;
+}
+
 # Create a new arena with the given capacity (bytes). Fixed-size, returns 0 when
-# exhausted — unchanged from every prior release.
+# exhausted — unchanged from every prior release. A negative capacity is refused (0):
+# its chunk, alloc(capacity + 16), is too short for the 16-byte chunk header, so the
+# cap word landed in the NEXT block and the arena's end became whatever that block's
+# owner wrote there (CHANGELOG [6.7.19]).
 fn arena_new(capacity): i64 {
+    if (capacity < 0) { return 0; }
     #ifdef CYRIUS_POISON
-    return _poison_arena_new(capacity);     # 6.6.18: the 64-byte header (owner list at a+56)
+    return _poison_arena_new(capacity);     # 6.6.18: the 72-byte header (owner list at a+56)
     #endif
     var a = alloc(56);
     if (a == 0) { return 0; }
-    var ch = alloc(capacity + 16);
+    var ch = _arena_chunk_new(capacity);
     if (ch == 0) { return 0; }
-    store64(ch, 0);                    # next
-    store64(ch + 8, capacity);         # cap
     var base = ch + 16;
     store64(a, base);
     store64(a + 8, base);
@@ -490,13 +642,14 @@ fn arena_new(capacity): i64 {
     store64(a + 24, ARENA_FULL_NULL);
     store64(a + 32, ch);               # first_chunk
     store64(a + 40, ch);               # cur_chunk
-    store64(a + 48, capacity);         # chunk_size for any future chunk
+    store64(a + 48, _arena_size_word(capacity));   # chunk_size for any future chunk
     return a;
 }
 
 # v6.5.9: an arena that chains a new chunk instead of failing. `initial` sizes the
-# first chunk and every subsequent one, so pick the common case rather than the worst
-# — overshooting the high-water mark is exactly the guess this removes the need for.
+# first chunk and is the grain of every later one (a later chunk is `initial` doubled
+# until its request fits), so pick the common case rather than the worst —
+# overshooting the high-water mark is exactly the guess this removes the need for.
 fn arena_new_growable(initial): i64 {
     var a = arena_new(initial);
     if (a == 0) { return 0; }
@@ -521,34 +674,53 @@ fn arena_on_full(a): i64 {
     return load64(a + 24);
 }
 
-# Move to the next chunk, re-using one the chain already holds if it is big enough,
-# otherwise linking a fresh one. Returns 1 on success, 0 if the backing alloc failed.
-fn _arena_grow(a, need): i64 {
-    var cur = load64(a + 40);
-    var nxt = load64(cur);
-    if (nxt != 0) {
-        if (load64(nxt + 8) >= need) {
-            store64(a + 40, nxt);
-            store64(a, nxt + 16);
-            store64(a + 8, nxt + 16);
-            store64(a + 16, nxt + 16 + load64(nxt + 8));
-            return 1;
-        }
-    }
-    # A single allocation larger than the chunk size gets its own right-sized chunk;
-    # otherwise every oversize request would fail against a too-small fresh chunk.
-    var want = load64(a + 48);
-    if (need > want) { want = need; }
-    var ch = alloc(want + 16);
-    if (ch == 0) { return 0; }
-    store64(ch, nxt);
-    store64(ch + 8, want);
-    store64(cur, ch);
+# Make chunk `ch` the arena's current chunk, its bump pointer at the start. Returns 1.
+fn _arena_use_chunk(a, ch): i64 {
     store64(a + 40, ch);
     store64(a, ch + 16);
     store64(a + 8, ch + 16);
-    store64(a + 16, ch + 16 + want);
+    store64(a + 16, ch + 16 + load64(ch + 8));
     return 1;
+}
+
+# The capacity of a chunk appended for a request of `need` bytes: the chunk size `cs`
+# (at least 16, so arena_new_growable(0) cannot double forever) doubled until it holds
+# `need`. A doubling alloc() could never serve (past ALLOC_MAX) sizes it to `need`
+# instead, which also keeps the arithmetic from overflowing.
+fn _arena_chunk_want(cs, need): i64 {
+    var want = cs;
+    if (want < 16) { want = 16; }
+    while (want < need) {
+        if (want > ALLOC_MAX - want) { return need; }
+        want = want + want;
+    }
+    return want;
+}
+
+# Move to the first chunk ahead of the current one with room for `need` bytes, or, when
+# none has, append a chunk at the tail sized by _arena_chunk_want (see "SO A NEW CHUNK
+# MUST BE ONE A LATER, LARGER REQUEST CAN RE-USE" above; CHANGELOG [6.7.19]). A refused
+# doubled chunk is retried once at exactly `need`. Returns 1 on success, 0 if the backing
+# alloc failed.
+fn _arena_grow(a, need): i64 {
+    var tail = load64(a + 40);
+    var ch = load64(tail);
+    while (ch != 0) {
+        if (load64(ch + 8) >= need) { return _arena_use_chunk(a, ch); }
+        tail = ch;
+        ch = load64(ch);
+    }
+    var want = _arena_chunk_want(_arena_chunk_size(a), need);
+    ch = _arena_chunk_new(want);
+    if (ch == 0) {
+        if (want == need) { return 0; }
+        ch = _arena_chunk_new(need);
+        if (ch == 0) { return 0; }
+    }
+    # A chunk an open scope served is not arena_free's to hand on, nor then is the chain.
+    if (_alloc_routes() == 1) { store64(a + 48, _arena_chunk_size(a)); }
+    store64(tail, ch);
+    return _arena_use_chunk(a, ch);
 }
 
 # Allocate size bytes from the arena, 8-byte aligned. Behaviour when the current
@@ -584,7 +756,7 @@ fn arena_alloc(a, size): i64 {
         # least `size`, but trusting that here means a grow that ever returns a
         # too-small chunk hands back a pointer with less memory behind it than was
         # asked for — a silent heap overflow, not a failed allocation. Found by
-        # mutation testing: deleting the `want = need` line inside _arena_grow left
+        # mutation testing: a grow that stopped sizing its new chunk to the request left
         # this path returning a 256-byte chunk for a 200 KB request and the test still
         # passed, because it only checked the pointer was non-zero.
         if (np2 > load64(a + 16)) { return 0; }
@@ -615,7 +787,9 @@ fn arena_alloc(a, size): i64 {
 # Reset the arena — all allocations from this arena are freed.
 # ⚠ For a GROW arena this rewinds to the FIRST chunk and KEEPS the chain, so the next
 # cycle re-uses the memory instead of re-allocating it. That retention is the point:
-# a request loop converges on its high-water mark and then allocates nothing at all.
+# a request loop converges on its high-water mark and then allocates nothing at all —
+# rising requests included: a new chunk is the chunk size doubled until its request
+# fits, so a ramp of sizes adds one chunk per power of two (CHANGELOG [6.7.19]).
 fn arena_reset(a): i64 {
     if (a == 0) { return 0; }
     #ifdef CYRIUS_POISON
@@ -623,10 +797,7 @@ fn arena_reset(a): i64 {
     #endif
     var first = load64(a + 32);
     if (first != 0) {
-        store64(a + 40, first);
-        store64(a, first + 16);
-        store64(a + 8, first + 16);
-        store64(a + 16, first + 16 + load64(first + 8));
+        _arena_use_chunk(a, first);
         return 0;
     }
     store64(a + 8, load64(a));
@@ -658,8 +829,9 @@ fn arena_remaining(a): i64 {
 }
 
 # Invalidate the arena: zero out the header so subsequent arena_alloc
-# returns 0. The backing buffer remains in the global bump heap until
-# process exit or alloc_reset() (bump allocator has no individual free).
+# returns 0, and give its chunks to the next arena that needs one of the
+# same capacity (6.7.22; "arena_free GIVES THE CHUNKS BACK" above). A
+# pointer into the arena may then read, or write, another arena's bytes.
 # Match this with arena_reset() before arena_free() if you want to
 # observe used-bytes go to 0 first.
 #
@@ -671,6 +843,7 @@ fn arena_free(a): i64 {
     #ifdef CYRIUS_POISON
     _poison_arena_quarantine(a);
     #endif
+    if ((load64(a + 48) >> 62) == 1) { _arena_spare_give(load64(a + 32)); }
     store64(a,      0);   # base = 0
     store64(a + 8,  0);   # ptr  = 0  (matches base; arena_used == 0)
     store64(a + 16, 0);   # end  = 0  (so arena_alloc's bounds check fails)
@@ -758,6 +931,81 @@ fn reset_via(a): i64 {
     return fncall1(load64(a + 24), load64(a + 32));
 }
 
+# ---- allocation scopes (6.7.19; the design and the state: lib/alloc_scope.cyr) ----
+
+# Serve alloc(size) from the innermost scope (alloc() calls this only while one routes). The
+# scope is cleared across the call, so the allocator's own alloc() calls (an arena's next
+# chunk, bump_allocator's alloc, test_allocator's) reach the global heap instead of recursing
+# into the scope for ever. Counts what it served, rounded up to 8 as alloc_used() counts.
+fn _alloc_scoped(size): i64 {
+    var s = _alloc_scope;
+    _alloc_scope = 0;
+    var p = alloc_via(s, size);
+    _alloc_scope = s;
+    if (p != 0) { _alloc_scope_bytes = _alloc_scope_bytes + ((size + 7) & (0 - 8)); }
+    return p;
+}
+
+# alloc(size) from the global heap whatever scope is open, for a block that must outlive any
+# scope: lib/poison.cyr's listed blocks (a scope's reset would re-issue a block still on the
+# poison live list). Once threads exist no scope routes, so it is plain alloc() and writes
+# nothing a peer thread could race on.
+fn _alloc_unscoped(size): i64 {
+    var s = _alloc_scope;
+    if (s == 0) { return alloc(size); }
+    if (_threads_active != 0) { return alloc(size); }
+    _alloc_scope = 0;
+    var p = alloc(size);
+    _alloc_scope = s;
+    return p;
+}
+
+# 1 when alloc() would route to a scope right now, else 0.
+fn _alloc_routes(): i64 {
+    if (_alloc_scope == 0) { return 0; }
+    if (_threads_active != 0) { return 0; }
+    return 1;
+}
+
+# Route every alloc() to Allocator `al` until the matching alloc_pop(): library code that
+# calls alloc() (and every container growing through default_alloc()) then draws from `al`,
+# while alloc_reset() still means the global heap. Scopes nest, up to 16 deep. Returns 0, or
+# -1 when `al` is 0, 16 scopes are open, or a thread has started (6.7.19's D7: the scope is
+# process-wide, so once threads exist nothing routes, and a scope open when the first thread
+# started stops routing). ⚠ A block a scope served dies with that allocator's reset — a Vec
+# made before the push and grown inside it moves into the scope — and alloc_used() does not
+# count it; alloc_scope_used() does.
+fn alloc_push(al): i64 {
+    if (al == 0) { return 0 - 1; }
+    if (_threads_active != 0) { return 0 - 1; }
+    if (_alloc_scope_n >= 16) { return 0 - 1; }
+    var e = &_alloc_scope_saved + _alloc_scope_n * 16;
+    store64(e, _alloc_scope);
+    store64(e + 8, _alloc_scope_bytes);
+    _alloc_scope_n = _alloc_scope_n + 1;
+    _alloc_scope = al;
+    _alloc_scope_bytes = 0;
+    return 0;
+}
+
+# Close the innermost scope: alloc() goes back to the scope it covered (the global heap at
+# the bottom). Pop only a push that returned 0. Returns 0, or -1 when no scope is open.
+fn alloc_pop(): i64 {
+    if (_alloc_scope_n == 0) { return 0 - 1; }
+    _alloc_scope_n = _alloc_scope_n - 1;
+    var e = &_alloc_scope_saved + _alloc_scope_n * 16;
+    _alloc_scope = load64(e);
+    _alloc_scope_bytes = load64(e + 8);
+    return 0;
+}
+
+# Bytes alloc() routed to the innermost open scope since its alloc_push (each request
+# rounded up to 8, as alloc_used() counts; what a nested scope took is that scope's), or 0
+# when none is open. A test asserts with it that a scope held every allocation.
+fn alloc_scope_used(): i64 {
+    return _alloc_scope_bytes;
+}
+
 # ---- shared helpers ----
 
 # Build an Allocator from 4 fn pointers + state. Used by the impl
@@ -779,18 +1027,29 @@ fn _alloc_free_noop(state, ptr): i64 {
     return 0;
 }
 
-# The copy every "alloc new + copy + leak old" realloc entry shares — _bump_realloc,
-# _arena_realloc, _test_realloc and lib/poison.cyr's _poison_va_realloc: min(old_size,
-# new_size) bytes from old_ptr to new_ptr, nothing when old_ptr is 0. The old block is not
-# freed (bump and arena memory comes back only at reset / exit). It replaced
-# `_alloc_realloc_via`, which claimed to be this shared shape but had no caller — it took
-# an Allocator where a vtable entry receives the STATE, so it could not be wired — while
-# each entry re-inlined the loop. CHANGELOG [6.6.20]
+# The copy every "alloc new + copy + leak old" realloc entry shares — _bump_realloc (a block
+# that is not the top one), _arena_realloc, _test_realloc and lib/poison.cyr's
+# _poison_va_realloc: min(old_size, new_size) bytes from old_ptr to new_ptr, nothing when
+# old_ptr is 0. The old block is not freed (bump and arena memory comes back only at reset /
+# exit). It replaced `_alloc_realloc_via`, which claimed to be this shared shape but had no
+# caller — it took an Allocator where a vtable entry receives the STATE, so it could not be
+# wired — while each entry re-inlined the loop. CHANGELOG [6.6.20]
+# Two 8-aligned blocks (every allocator here hands those out) copy a word at a time, then the
+# byte tail: file_read_whole* grows a bump-heap buffer through realloc_via since 6.7.19 (every
+# other Allocator still memcpys), and the byte loop made each copy it cannot avoid 6x slower
+# (16 MiB on x86_64: 27.4 ms, now 4.2; memcpy 3.8). Never a wider access than both pointers'
+# alignment (aarch64 with the MMU off faults on one). CHANGELOG [6.7.19]
 fn _alloc_copy_min(new_ptr, old_ptr, old_size, new_size): i64 {
     if (old_ptr == 0) { return 0; }
     var copy_size = old_size;
     if (new_size < copy_size) { copy_size = new_size; }
     var i = 0;
+    if (((new_ptr | old_ptr) & 7) == 0) {
+        while (i + 8 <= copy_size) {
+            store64(new_ptr + i, load64(old_ptr + i));
+            i = i + 8;
+        }
+    }
     while (i < copy_size) {
         store8(new_ptr + i, load8(old_ptr + i));
         i = i + 1;
@@ -808,20 +1067,114 @@ fn _alloc_copy_min(new_ptr, old_ptr, old_size, new_size): i64 {
 # global allocation, so use carefully when other code on the same
 # heap might still hold pointers.
 #
-# free is the shared no-op and realloc copies through the shared
-# _alloc_copy_min — bump can't individually free, and realloc's
-# "alloc new + leak old" is the honest semantics.
+# free is the shared no-op. realloc GROWS THE TOP BLOCK IN PLACE (below); any other block is
+# "alloc new + copy (the shared _alloc_copy_min) + leak old" — bump can't individually free.
+#
+# ⛔ 6.7.19 — A GROWING BUFFER KEPT EVERY SIZE IT PASSED THROUGH. A buffer that doubles
+# (file_read_whole* on a pipe or /proc, which report no size) was always the newest block, yet
+# each growth allocated a new block and left the old one on the heap: 4 KiB + 8 KiB + ... + the
+# final capacity, twice that capacity — a pipe of 2^24 + 1 bytes took 67,104,880 bytes of heap
+# (4.0x). Now a realloc of the TOP block (its end is the bump pointer) extends it where it
+# stands, bounded by the current chunk / reserve as alloc() is (past it: the copy, as before), so
+# a doubling buffer costs its final capacity alone. The block keeps its address and its bytes;
+# the bytes it gains read zero, exactly as the copy's fresh block's do. A shrink, and a block
+# that is not the top, still copy. alloc_used() counts the growth only.
+# (issues/archived/2026-10-28-file-read-whole-keeps-outgrown-buffers.md) CHANGELOG [6.7.19]
 
 fn _bump_alloc(state, size): i64 {
     return alloc(size);
 }
 
 fn _bump_realloc(state, old_ptr, old_size, new_size): i64 {
+    if (_bump_grow_in_place(old_ptr, old_size, new_size) == 1) { return old_ptr; }
     var new_ptr = alloc(new_size);
     if (new_ptr == 0) { return 0; }
     _alloc_copy_min(new_ptr, old_ptr, old_size, new_size);
     return new_ptr;
 }
+
+# 1 when the alloc() block at `p` (old_size bytes) now holds new_size bytes where it stands: a
+# growth of the heap's top block with room before the chunk's (reserve's, guest break's) end.
+# 0 changes nothing: a shrink, a block that is not the top, no room, or an open alloc_push scope
+# (alloc() serves the scope, and the realloc moves the block into it, as before). The old
+# block's slack past old_size is zeroed, so every byte past old_size reads 0, as the copy's
+# fresh block's do. CHANGELOG [6.7.19]
+fn _bump_grow_in_place(p, old_size, new_size): i64 {
+    if (p == 0) { return 0; }
+    if (old_size <= 0) { return 0; }
+    if (new_size <= old_size) { return 0; }
+    if (new_size > ALLOC_MAX) { return 0; }
+    if (_alloc_routes() == 1) { return 0; }
+    #ifdef CYRIUS_POISON
+    if (_poison_alloc_armed() == 1) { return _poison_grow_top(p, old_size, new_size); }
+    #endif
+    var o8 = (old_size + 7) & (0 - 8);
+    if (_alloc_top_resize(p, o8, (new_size + 7) & (0 - 8)) == 0) { return 0; }
+    _alloc_zero(p + old_size, o8 - old_size);
+    return 1;
+}
+
+# CYRIUS_POISON, where alloc() arms its blocks (Linux, macOS, Windows): grow the armed block whose
+# user bytes start at `u` in place. Only alloc()'s own live block whose recorded request is
+# old_req qualifies, and only with both redzones intact (an overflow already written stays where
+# the report found it: the copy keeps the block). Its header is read only once the block is
+# known to end at the bump pointer (a pointer from anywhere else may have nothing mapped below
+# it). The whole step holds the poison lock (a sweep sees the old layout or the new one), with
+# the alloc lock inside it, the order alloc_fork_prepare takes them in. The old trailing redzone
+# becomes user bytes (zero), a new one is armed past new_req, and the header records new_req.
+# alloc_used() moves by the rounded growth, as without poison, except where the redzones change
+# whether the growth fits the chunk / reserve. CHANGELOG [6.7.19]
+#ifdef CYRIUS_POISON
+fn _poison_grow_top(u, old_req, new_req): i64 {
+    var blk = u - _POISON_RZ - _POISON_HDR;
+    var ot = _poison_bump_total(old_req);
+    _poison_lock_acquire();
+    if (_poison_is_top(blk, ot) == 0) { _poison_lock_release(); return 0; }
+    if (_poison_grow_ok(blk, old_req) == 0) { _poison_lock_release(); return 0; }
+    if (_alloc_top_resize(blk, ot, _poison_bump_total(new_req)) == 0) {
+        _poison_lock_release();
+        return 0;
+    }
+    _poison_set(u + old_req, ot - _POISON_HDR - _POISON_RZ - old_req, 0);
+    var meta = load64(blk + 8);
+    _poison_set(u + new_req, _POISON_RZ + ((new_req + 7) & (0 - 8)) - new_req, meta >> 56);
+    store64(blk + 8, meta - (meta & 0xFFFFFFFFFFFF) + new_req);
+    _poison_lock_release();
+    return 1;
+}
+
+# 1 when [blk, blk + ot) ends at the bump pointer, inside the heap's current chunk / reserve —
+# on macOS / Windows the current spill chunk past the reserve too (CHANGELOG [6.7.21]).
+fn _poison_is_top(blk, ot): i64 {
+    var top = 0;
+    _alloc_lock_acquire();
+    if (_heap_base != 0) {
+        if (blk >= _heap_base) {
+            if (blk + ot == _heap_ptr) { top = 1; }
+        }
+    }
+    #ifdef CYRIUS_TARGET_MACOS
+    if (_alloc_top_region(blk, ot) == 2) { top = 1; }
+    #endif
+    #ifdef CYRIUS_TARGET_WIN
+    if (_alloc_top_region(blk, ot) == 2) { top = 1; }
+    #endif
+    _alloc_lock_release();
+    return top;
+}
+
+# 1 when `blk` is a live alloc() block (kind 1, not DEAD) recording a request of `req` bytes,
+# with both redzones intact. Under the poison lock.
+fn _poison_grow_ok(blk, req): i64 {
+    var meta = load64(blk + 8);
+    if (_poison_meta_ok(meta) == 0) { return 0; }
+    if (((meta >> 48) & 15) != 1) { return 0; }
+    if (((meta >> 55) & 1) == 1) { return 0; }
+    if ((meta & 0xFFFFFFFFFFFF) != req) { return 0; }
+    if (_poison_check_bump(blk) != 0) { return 0; }
+    return 1;
+}
+#endif
 
 fn _bump_reset(state): i64 {
     return alloc_reset();
@@ -843,9 +1196,9 @@ fn bump_allocator(): i64 {
 # size and returns an Allocator that dispatches through the arena's
 # bump pointer. Resetting the arena via `reset_via(a)` only frees
 # THIS allocator's allocations — global state and other arenas
-# untouched. The arena's backing memory is itself allocated from
-# the global bump; freeing the Allocator's `state` pointer is not
-# meaningful (no individual free on the global bump either).
+# untouched. `arena_free(allocator_state(a))` ends it: the chunks go to
+# later arenas (6.7.22); the 40-byte Allocator and the 56-byte arena
+# header stay on the global bump.
 
 fn _arena_realloc(state, old_ptr, old_size, new_size): i64 {
     var new_ptr = arena_alloc(state, new_size);
@@ -949,8 +1302,9 @@ fn test_allocator_fail_after(a, n): i64 {
     return 0;
 }
 
-# Read the running alloc count (number of successful alloc_via
-# calls, including ones that returned 0 because of fail_after).
+# Read the running request count: every alloc_via and realloc_via made
+# through this allocator since it was built or last reset_via'd, the ones
+# fail_after refused included. CHANGELOG [6.7.21]
 fn test_allocator_alloc_count(a): i64 {
     return load64(allocator_state(a));
 }

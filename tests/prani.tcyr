@@ -145,4 +145,4 @@ while (dj < vec_len(dbase)) { var db = pr_abs(vec_get(dbase, dj)); if (pr_gt(db,
 assert_neq(dmax2, dmax, "effort 0.5 and effort 0.76 render differently");
 
 var rc = assert_summary();
-syscall(60, rc);
+syscall(SYS_EXIT, rc);

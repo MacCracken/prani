@@ -47,4 +47,4 @@ assert_eq(lg_one(2, "prani: logging.tcyr warn, suppressed"), 0, "warn above the 
 assert_eq(lg_one(1, "prani: logging.tcyr error, at the level"), 1, "control: error at the level still logs");
 
 var rc = assert_summary();
-syscall(60, rc);
+syscall(SYS_EXIT, rc);

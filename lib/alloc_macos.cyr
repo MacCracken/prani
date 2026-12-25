@@ -2,15 +2,38 @@
 # Drop-in replacement for alloc.cyr on macOS (which has no brk syscall).
 # API-compatible: alloc_init(), alloc(size), alloc_reset(), alloc_used().
 #
-# Uses mmap(MAP_PRIVATE|MAP_ANON) for memory. Grows in 1MB chunks.
+# Uses mmap(MAP_PRIVATE|MAP_ANON) for memory: one 256 MB reserve at alloc_init, bumped first, then
+# CHUNKS past it. A request is served from the reserve while it fits; one that does not goes to
+# the current spill chunk, and one that does not fit that either maps a fresh chunk of the larger
+# of a grain (256 MB) and the request: a grain chunk becomes the current spill chunk (the bump
+# pointer moves into it), a request larger than a grain keeps a mapping of its own. alloc_used()
+# is the running total over all of them, and alloc_reset() rewinds the reserve and drops the spill
+# chunks (a later spill maps a fresh, zeroed one) — lib/alloc.cyr's Linux chunking.
+#
+# ⛔ Until 6.7.21 nothing past the reserve was a chunk: each request that did not fit took its OWN
+# mmap and the bump pointer never moved, so once 256 MB was used EVERY alloc() — 24 bytes too —
+# was a mapping of its own, and alloc_used() froze at 268,435,456. CHANGELOG [6.7.21]
+#
+# The reserve stays the FIRST region every request is tried in, and `_heap_base` / `_heap_ptr` /
+# `_heap_end` keep naming it: lib/sankoch.cyr's arena guard reads them as the one region
+# alloc_reset() rewinds, with whatever does not fit it "never recycled" — the argument its
+# stranded-canary test rests on.
 #
 # Self-contained (no `lib/syscalls.cyr` dep). Uses Linux syscall
 # numbers 9/11 inline; aarch64 Mach-O ESYSXLAT translates to BSD-arm64
 # equivalents at emit time. See CHANGELOG [5.5.16].
 
-var _heap_base = 0;
-var _heap_ptr = 0;
-var _heap_end = 0;
+# The allocation-scope state this alloc() tests (alloc_push; CHANGELOG [6.7.19]). lib/alloc.cyr
+# has already included it, so here it is a no-op unless this file is read on its own.
+include "lib/alloc_scope.cyr"
+
+var _heap_base = 0;          # the reserve: the first chunk, the one alloc_reset() rewinds
+var _heap_ptr = 0;           # its bump pointer
+var _heap_end = 0;           # its end
+var _heap_spill_base = 0;    # the current spill chunk past the reserve (0: none since init / reset)
+var _heap_spill_ptr = 0;     # its bump pointer
+var _heap_spill_end = 0;     # its end
+var _heap_used = 0;          # bytes handed out since init / reset, every chunk counted (alloc_used())
 
 # Maximum single allocation size (2 GiB) — matches alloc.cyr
 var ALLOC_MAX = 0x80000000;   # 2 GiB (v6.4.51: was 256 MiB; output_buf allocs 1 GiB off-heap)
@@ -26,8 +49,17 @@ var ALLOC_MAX = 0x80000000;   # 2 GiB (v6.4.51: was 256 MiB; output_buf allocs 1
 # whole ~78MB heap once) while the cyrius wrapper SIGBUS'd on its 2nd MB.
 var _MACOS_HEAP_RESERVE = 0x10000000;   # 256 MB virtual, lazy-committed
 
+# A spill chunk's size, the grain: 256 MB virtual, lazy-committed like the reserve (macOS
+# overcommits anonymous mmap — only touched pages cost RAM). CHANGELOG [6.7.21]
+var _MACOS_HEAP_GRAIN = 0x10000000;
+
+# ⚠ Each public fn here declares `: i64`, as its lib/alloc.cyr twin does. Until 6.7.19 none did, and
+# an untyped result is not i64-typed, so `println(alloc_used() - before)` dispatched to
+# println(cstring) instead of println_int and read the count as an address: a crash here and a
+# number on Linux. CHANGELOG [6.7.19]
+
 # Initialize the heap allocator (must call before any alloc)
-fn alloc_init() {
+fn alloc_init(): i64 {
     # Idempotent (v6.1.23): re-call is a no-op once the heap is up — pre-fix every
     # recall mmap'd a fresh 256 MB reservation, abandoning the live one. Free via
     # alloc_reset(). See issue 2026-06-09-chunked-alloc-init-not-idempotent.
@@ -43,96 +75,150 @@ fn alloc_init() {
     return _heap_base;
 }
 
-# Allocate size bytes from the heap, 8-byte aligned
-fn alloc(size) {
+# Serve `size` bytes (8-aligned) past the reserve: from the current spill chunk when it has room,
+# else from a fresh mapping of the larger of a grain and the request. A grain chunk becomes the
+# current spill chunk (the bump pointer moves into it); a request larger than a grain keeps a
+# mapping of its own, and the current chunk stays. Unhinted mmap(0, n): macOS does NOT honor
+# address hints (no MAP_FIXED), so no chunk is ever contiguous with another, and none needs to be
+# (a block never spans two). Every mapping is fresh and kernel-zeroed and never recycled, so none
+# is an alloc_reset memory-reuse channel. Returns the block, or 0 when mmap refuses. Under
+# alloc()'s lock. (6.4.52's issue 2026-07-11-macos-windows-large-single-allocation-path.md made the
+# large request its own mapping, replacing a hinted 1 MiB grow loop that could never succeed on
+# macOS; CHANGELOG [6.7.21] made the small one a chunk's.)
+fn _macos_spill(size): i64 {
+    var p = _heap_spill_ptr;
+    if (p != 0) {
+        if (p + size <= _heap_spill_end) {
+            _heap_spill_ptr = p + size;
+            return p;
+        }
+    }
+    if (size > _MACOS_HEAP_GRAIN) {
+        var big = syscall(9, 0, size, 3, 0x1002, 0 - 1, 0);
+        if (big <= 0) { return 0; }
+        return big;
+    }
+    var base = syscall(9, 0, _MACOS_HEAP_GRAIN, 3, 0x1002, 0 - 1, 0);
+    if (base <= 0) { return 0; }
+    _heap_spill_base = base;
+    _heap_spill_ptr = base + size;
+    _heap_spill_end = base + _MACOS_HEAP_GRAIN;
+    return base;
+}
+
+# Allocate size bytes from the heap, 8-byte aligned: from the reserve while the request fits it,
+# else past it (_macos_spill). Returns 0 for a refused request or a refused mapping.
+fn alloc(size): i64 {
     # Pure validation OUTSIDE the v6.0.64 alloc lock (no shared state).
     if (size <= 0) { return 0; }
     if (size > ALLOC_MAX) { return 0; }
+    if (_alloc_scope != 0) {       # an open scope takes it (alloc_push; CHANGELOG [6.7.19])
+        if (_threads_active == 0) { return _alloc_scoped(size); }
+    }
     #ifdef CYRIUS_POISON
     var pz_req = size;       # 6.6.18: redzone room, after the checks on the REQUEST
     size = size + _POISON_HDR + _POISON_RZ + _POISON_RZ;
     #endif
     # Align to 8 bytes (local).
     size = (size + 7) & (0 - 8);
-    # --- critical section (shared bump pointer) ---
+    # --- critical section (the bump pointers and the chunk switch) ---
     _alloc_lock_acquire();
     # v5.8.37 — lazy-init the heap if alloc_init() was never called
     # (now race-safe). Mirrors lib/alloc.cyr; see its header.
     if (_heap_base == 0) { alloc_init(); }
-    #ifdef CYRIUS_POISON
-    # 6.6.18 review: the reserve-fit decision alloc_used() reports must be the NON-poison one.
-    # The redzones fill the reserve sooner, so a request that fits without poison can take the
-    # `big` path here; the shadow counter advances by the rounded request exactly when the
-    # non-poison request would have fit the reserve, whichever path the poisoned block takes.
-    var pz_cnt = _poison_shadow_take(pz_req, _heap_end - _heap_base);
-    #endif
-    # v6.4.52 — large-object path. macOS does NOT honor mmap address hints
-    # (no MAP_FIXED), so the single reserve can't grow contiguously; a request
-    # that won't fit the remaining reserve gets its OWN unhinted mmap(0, size),
-    # returned directly — the bump pointer is untouched and no contiguity is
-    # required. macOS overcommits anonymous mmap, so a 1 GiB mapping costs only
-    # its touched pages (exactly like the 256 MiB reserve at alloc_init). The
-    # mapping is fresh + kernel-zeroed and never recycled, so it is not an
-    # alloc_reset memory-reuse channel. Mirrors lib/alloc.cyr's fresh-chunk-
-    # per-large-request; this REPLACES the old hinted 1 MiB grow loop, which
-    # could never succeed on macOS (the hint contract broke contiguity).
-    # See issue 2026-07-11-macos-windows-large-single-allocation-path.md.
-    if (_heap_ptr + size > _heap_end) {
-        var big = syscall(9, 0, size, 3, 0x1002, 0 - 1, 0);
-        if (big < 0) {
-            #ifdef CYRIUS_POISON
-            _poison_shadow_undo(pz_req, pz_cnt);
-            #endif
-            _alloc_lock_release();
-            return 0;
-        }
-        _alloc_lock_release();
-        #ifdef CYRIUS_POISON
-        return _poison_arm_alloc(big, pz_req, pz_cnt);
-        #endif
-        return big;
-    }
     var ptr = _heap_ptr;
-    var new_ptr = ptr + size;
-    # Overflow check
-    if (new_ptr < ptr) { _alloc_lock_release(); return 0; }
-    _heap_ptr = new_ptr;
+    if (ptr + size <= _heap_end) {
+        _heap_ptr = ptr + size;
+    } else {
+        ptr = _macos_spill(size);
+        if (ptr == 0) { _alloc_lock_release(); return 0; }
+    }
+    _heap_used = _heap_used + size;
+    #ifdef CYRIUS_POISON
+    # alloc_used() counts the REQUEST in every chunk, as on Linux, so it is the non-poison number
+    # whichever region the redzoned block landed in. CHANGELOG [6.7.21]
+    _heap_used = _heap_used - size + ((pz_req + 7) & (0 - 8));
+    #endif
     _alloc_lock_release();
     #ifdef CYRIUS_POISON
-    return _poison_arm_alloc(ptr, pz_req, pz_cnt);   # armed + published outside the lock
+    return _poison_arm_alloc(ptr, pz_req, 1);   # armed + published outside the lock
     #endif
     return ptr;
 }
 
+# Which bump region [blk, blk + n) is the top block of: 1 the reserve, 2 the current spill chunk,
+# 0 neither (a block below a top, a mapping of its own, memory the heap never issued). Under
+# alloc()'s lock. CHANGELOG [6.7.21]
+fn _alloc_top_region(blk, n): i64 {
+    if (_heap_base == 0) { return 0; }
+    if (blk >= _heap_base) {
+        if (blk + n == _heap_ptr) { return 1; }
+    }
+    if (_heap_spill_base != 0) {
+        if (blk >= _heap_spill_base) {
+            if (blk + n == _heap_spill_ptr) { return 2; }
+        }
+    }
+    return 0;
+}
+
+# Grow the heap block [blk, blk + o8) to n8 bytes where it stands: 1 when it is the TOP block of
+# the reserve or of the current spill chunk and that region has room, 0 when nothing changed (a
+# request larger than a grain has its own mapping and is never a top). The bytes it gains were
+# never issued since the region was mapped or alloc_reset scrubbed it, so they read zero.
+# alloc_used() counts the growth; under CYRIUS_POISON `blk` is an armed block and n8 - o8 is its
+# rounded request's growth, as on Linux. _bump_realloc's in-place path (CHANGELOG [6.7.19]).
+fn _alloc_top_resize(blk, o8, n8): i64 {
+    _alloc_lock_acquire();
+    var r = _alloc_top_region(blk, o8);
+    var ok = 0;
+    if (r == 1) {
+        if (blk + n8 <= _heap_end) { _heap_ptr = blk + n8; ok = 1; }
+    }
+    if (r == 2) {
+        if (blk + n8 <= _heap_spill_end) { _heap_spill_ptr = blk + n8; ok = 1; }
+    }
+    if (ok == 1) { _heap_used = _heap_used + n8 - o8; }
+    _alloc_lock_release();
+    return ok;
+}
+
 # Reset the heap, freeing all allocations at once. Locked so a concurrent
 # alloc() can't observe a half-updated bump pointer.
-fn alloc_reset() {
+fn alloc_reset(): i64 {
     #ifdef CYRIUS_POISON
     poison_forget_all();     # 6.6.18: every listed block dies here, and its address is re-issued
     #endif
     _alloc_lock_acquire();
     # Scrub the reclaimed span before rewinding so a later alloc() can't read
     # the prior occupant's bytes (memory-reuse info-leak, CVE-2026-34988 class;
-    # v6.4.1). One contiguous reserved region here, so [_heap_base, _heap_ptr)
-    # is the exact written extent (always within the committed [_heap_base,
-    # _heap_end)). _alloc_zero is the un-gated helper in lib/alloc.cyr.
+    # v6.4.1). The reserve is the one region this re-issues, and [_heap_base,
+    # _heap_ptr) is its exact written extent (always within the mapped
+    # [_heap_base, _heap_end)). The spill chunks are dropped, never recycled: a
+    # later spill maps a fresh, zeroed one (as Linux drops its later chunks).
+    # _alloc_zero is the un-gated helper in lib/alloc.cyr.
     var span = _heap_ptr - _heap_base;
     if (span > 0) { _alloc_zero(_heap_base, span); }
     _heap_ptr = _heap_base;
+    _heap_spill_base = 0;
+    _heap_spill_ptr = 0;
+    _heap_spill_end = 0;
+    _heap_used = 0;
+    _arena_spare_drop();     # lib/alloc.cyr: the spare chunks sit in what this re-issues
     #ifdef CYRIUS_POISON
-    _poison_shadow = 0;
     _poison_hidden = 0;
     #endif
     _alloc_lock_release();
     return 0;
 }
 
-# Return the number of heap bytes currently in use
-fn alloc_used() {
+# Return the number of heap bytes handed out since init / reset, in every chunk (6.7.21: it
+# stopped at the reserve).
+fn alloc_used(): i64 {
     #ifdef CYRIUS_POISON
-    return _poison_shadow - _poison_hidden;
+    return _heap_used - _poison_hidden;     # 6.6.18: arena blocks are not global heap use
     #endif
-    return _heap_ptr - _heap_base;
+    return _heap_used;
 }
 
 # v6.0.57: the arena_* allocator (arena_new / arena_alloc / arena_reset /

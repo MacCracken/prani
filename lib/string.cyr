@@ -8,58 +8,268 @@
 # so a caller that already pulled alloc in pays nothing. CHANGELOG [6.6.6]
 include "lib/alloc.cyr"
 
-# Length of null-terminated string (word-at-a-time, portable)
+# Length of a NUL-terminated string, a word at a time from its first byte. It reads the 8-aligned
+# word holding s and forces that word's (s & 7) bytes BEFORE s to 0xFF, so the zero-byte test
+# ((v - 0x0101..01) & ~v & 0x8080..80) sees only the string's bytes. There is no byte prologue to
+# the next 8-byte boundary, so a string's cost no longer depends on its offset mod 8 (cycc packs
+# literals unaligned: 1.7x at offset 1 against offset 0). The NUL's index in the hit word comes from
+# the test's LOWEST flag — always a true zero byte, as a borrow only runs upward from one — by a
+# multiply, not a byte loop. Every load is an aligned word holding a byte of the string, so it never
+# crosses a page and is legal with the MMU off (aarch64 bare metal), on cx and on every target: one
+# path, little-endian like every cyrius target. The constants live in locals and the loop tests v
+# without storing the flags: aarch64 then reads each constant with one load instead of building it
+# and spilling around it (pi: 49 - 60 ns for 13 bytes at any offset, against 70 - 87 with literal
+# constants and 67 - 102 for 6.7.20's strlen). CHANGELOG [6.7.21]
 fn strlen(s: cstring): i64 {
-    # Byte-at-a-time until 8-byte aligned
-    var n: i64 = 0;
-    while ((s + n) & 7 != 0) {
-        if (load8(s + n) == 0) { return n; }
-        n = n + 1;
-    }
-    # Word-at-a-time: read 8 bytes, detect any zero byte via
-    # (v - 0x0101..01) & ~v & 0x8080..80
     var lo = 0x0101010101010101;
     var hi = 0x8080808080808080;
-    var done = 0;
-    while (done == 0) {
-        var v = load64(s + n);
-        if ((v - lo) & (v ^ 0xFFFFFFFFFFFFFFFF) & hi != 0) {
-            # Zero byte found in this word — find which one
-            for (var i = 0; i < 8; i = i + 1) {
-                if (load8(s + n + i) == 0) { return n + i; }
-            }
-        }
-        n = n + 8;
+    var a = s & (0 - 8);
+    var v = load64(a) | ((1 << ((s & 7) << 3)) - 1);
+    while (((v - lo) & ~v & hi) == 0) {
+        a = a + 8;
+        v = load64(a);
     }
-    return n;
+    # z & (0 - z) = the lowest flag, bit 8i + 7; >> 7 = 1 << 8i; the multiply puts i in the top byte.
+    var z = (v - lo) & ~v & hi;
+    var m = 0x0001020304050607;
+    return a - s + ((((z & (0 - z)) >> 7) * m) >> 56);
 }
 
 # Compare two null-terminated strings. Returns 1 if equal, 0 if not.
+#
+# One pass, eight bytes a step, stopping at the first difference or at a's NUL (6.7.20 took strlen of
+# both, then memeq: three passes). A word holding a's NUL compares only through it: the mask
+# (lowest flag << 1) - 1 keeps the bytes up to the NUL (the zero test's lowest flag is a true zero; a
+# flag in byte 7 shifts out and the mask is all ones). A word is read only while every byte before it
+# compared equal and none was a NUL, so no read passes either string's end by more than its own
+# word. x86, cx and PE load unaligned words while a + i and b + i are both 8 or more bytes from the end
+# of their 4 KiB pages, else a byte step — no load crosses into a page the strings do not reach.
+# aarch64 loads only aligned words (the MMU-off rule): when a and b are equal mod 8, the aligned words
+# holding them, the bytes before a and b forced to 0xFF in both first words (equal, and no NUL); when
+# they are not, one byte loop. CHANGELOG [6.7.21]
 fn streq(a: cstring, b: cstring): i64 {
-    var la = strlen(a);
-    var lb = strlen(b);
-    if (la != lb) { return 0; }
-    return memeq(a, b, la);
+    var lo = 0x0101010101010101;
+    var hi = 0x8080808080808080;
+    var va = 0;
+    var vb = 0;
+    #ifdef CYRIUS_ARCH_AARCH64
+    if (((a ^ b) & 7) == 0) {
+        var k = a & 7;
+        var m0 = (1 << (k << 3)) - 1;
+        var pa = a - k;
+        var pb = b - k;
+        va = load64(pa) | m0;
+        vb = load64(pb) | m0;
+        while (((va - lo) & ~va & hi) == 0) {
+            if (va != vb) { return 0; }
+            pa = pa + 8;
+            pb = pb + 8;
+            va = load64(pa);
+            vb = load64(pb);
+        }
+        var z = (va - lo) & ~va & hi;
+        if (((va ^ vb) & (((z & (0 - z)) << 1) - 1)) != 0) { return 0; }
+        return 1;
+    }
+    var t = 0;
+    var c = load8(a);
+    while (c == load8(b + t)) {
+        if (c == 0) { return 1; }
+        t = t + 1;
+        c = load8(a + t);
+    }
+    return 0;
+    #else
+    var i = 0;
+    while (1) {
+        if (((a + i) & 4095) <= 4088 && ((b + i) & 4095) <= 4088) {
+            va = load64(a + i);
+            vb = load64(b + i);
+            var zz = (va - lo) & ~va & hi;
+            if (zz != 0) {
+                if (((va ^ vb) & (((zz & (0 - zz)) << 1) - 1)) != 0) { return 0; }
+                return 1;
+            }
+            if (va != vb) { return 0; }
+            i = i + 8;
+        } else {
+            var ca = load8(a + i);
+            if (ca != load8(b + i)) { return 0; }
+            if (ca == 0) { return 1; }
+            i = i + 1;
+        }
+    }
+    return 0;
+    #endif
 }
 
-# Compare first n bytes. Returns 1 if equal, 0 if not.
+# Compare first n bytes. Returns 1 if equal, 0 if not; n <= 0 compares nothing (1).
+#
+# Eight bytes a compare, and NO LOAD REACHES A PAGE THE BYTE LOOP WOULD NOT: a byte loop stops at the
+# first differing byte, so callers pass an n that runs past a NUL-terminated buffer whose bytes differ
+# before its end — the derive reader's own `memeq(json + p, "true", 4)` with the NUL as the last byte
+# of a page (tests/tcyr/crossos/derive_from_json_str_unterminated.tcyr). Every word read lies inside
+# the page of a byte the byte loop reads (one at or below the first difference), so such a call reads
+# what it read through 6.7.20 and no fault is new. The first byte is compared alone first, so a
+# mismatch there (a scan's common case) costs what the byte loop's did.
+# x86, cx and PE load unaligned words while both a + i and b + i are 8 or more bytes from the end of
+# their 4 KiB pages (page sizes are multiples of 4 KiB), a byte at a time across a page end, then ONE
+# word at n - 8 overlapping the last; n 4..7: two overlapping 4-byte loads when both ranges lie inside
+# one page; else bytes.
+# aarch64 loads only aligned words, so it runs with the MMU off (memcpy's rule, CHANGELOG [6.7.19]):
+# when a and b are equal mod 8, the aligned word holding a (its bytes before a shifted out), aligned
+# words, and the last aligned word masked to the bytes below n; otherwise, from 16 bytes up, bytes to
+# an 8-aligned a, then each 8 bytes of b merged by shifts from the two aligned words they straddle
+# (_mem_fwd_mis's shape) — the upper word read only after the chunk's bytes in the lower one compared
+# equal when it starts a 4 KiB page — then bytes (under 16: bytes). CHANGELOG [6.7.21]
 fn memeq(a, b, n): i64 {
-    for (var i = 0; i < n; i = i + 1) {
+    if (n <= 0) { return 1; }
+    if (load8(a) != load8(b)) { return 0; }
+    #ifdef CYRIUS_ARCH_AARCH64
+    var i = 0;
+    if (((a ^ b) & 7) == 0) {
+        var k = a & 7;
+        if (k != 0) {
+            # The bytes of a's first word from a on, in the low 8 - k bytes (>> is logical).
+            var x = (load64(a - k) ^ load64(b - k)) >> (k << 3);
+            if (n < 8 - k) { x = x & ((1 << (n << 3)) - 1); }
+            if (x != 0) { return 0; }
+            i = 8 - k;
+        }
+        var last = n - 8;
+        while (i <= last) {
+            if (load64(a + i) != load64(b + i)) { return 0; }
+            i = i + 8;
+        }
+        if (i < n) {
+            if (((load64(a + i) ^ load64(b + i)) & ((1 << ((n - i) << 3)) - 1)) != 0) { return 0; }
+        }
+        return 1;
+    }
+    if (n < 16) {
+        # Too short for the merge to pay (pi: a 7-byte compare 74 ns as bytes, 94 merged).
+        i = 1;
+        while (i < n) {
+            if (load8(a + i) != load8(b + i)) { return 0; }
+            i = i + 1;
+        }
+        return 1;
+    }
+    while (i < n && ((a + i) & 7) != 0) {
         if (load8(a + i) != load8(b + i)) { return 0; }
+        i = i + 1;
+    }
+    var mlast = n - 8;
+    if (i <= mlast) {
+        # b + i is not 8-aligned here: k2 of its bytes lie in the word below.
+        var k2 = (b + i) & 7;
+        var sh = k2 << 3;
+        var rs = 64 - sh;
+        var lowm = (1 << rs) - 1;
+        var p = b + i - k2;
+        var w = load64(p);
+        while (i <= mlast) {
+            p = p + 8;
+            if ((p & 4095) == 0) {
+                # The upper word starts a page: the chunk's 8 - k2 bytes in w must match first.
+                if ((((w >> sh) ^ load64(a + i)) & lowm) != 0) { return 0; }
+            }
+            var v = load64(p);
+            if (load64(a + i) != ((w >> sh) | (v << rs))) { return 0; }
+            w = v;
+            i = i + 8;
+        }
+    }
+    while (i < n) {
+        if (load8(a + i) != load8(b + i)) { return 0; }
+        i = i + 1;
     }
     return 1;
+    #else
+    if (n < 8) {
+        if (n >= 4) {
+            if (((a & 4095) + n) <= 4096 && ((b & 4095) + n) <= 4096) {
+                if (load32(a) != load32(b)) { return 0; }
+                if (load32(a + n - 4) != load32(b + n - 4)) { return 0; }
+                return 1;
+            }
+        }
+        var t = 1;
+        while (t < n) {
+            if (load8(a + t) != load8(b + t)) { return 0; }
+            t = t + 1;
+        }
+        return 1;
+    }
+    var j = 0;
+    var last = n - 8;
+    while (j <= last) {
+        # Bytes before the nearer of the two page ends; the words wholly below it, else one byte.
+        var r = 4096 - ((a + j) & 4095);
+        var rb = 4096 - ((b + j) & 4095);
+        if (rb < r) { r = rb; }
+        var e = j + r - 8;
+        if (e > last) { e = last; }
+        if (e < j) {
+            if (load8(a + j) != load8(b + j)) { return 0; }
+            j = j + 1;
+        } else {
+            while (j <= e) {
+                if (load64(a + j) != load64(b + j)) { return 0; }
+                j = j + 8;
+            }
+        }
+    }
+    if (j < n) {
+        # The word at n - 8 overlaps the last bytes; its bytes below j compared equal already.
+        if (((a + last) & 4095) <= 4088 && ((b + last) & 4095) <= 4088) {
+            if (load64(a + last) != load64(b + last)) { return 0; }
+            return 1;
+        }
+        while (j < n) {
+            if (load8(a + j) != load8(b + j)) { return 0; }
+            j = j + 1;
+        }
+    }
+    return 1;
+    #endif
 }
 
-# Copy n bytes from src to dst.
-#
-# Historically this used a 15-byte x86 `cld; mov rdi/rsi/rcx; rep movsb`
-# inline asm block — fine on x86, but emitted identically by the
-# aarch64 backend, which then lost 4-byte instruction alignment for
-# every call site downstream. Any aarch64 program `include`ing this
-# file would misalign and SIGILL. Pure-Cyrius loop works on both
-# arches; rep-movsb was a micro-optimisation, not load-bearing.
-fn memcpy(dst, src, n): i64 {
+# The forward copy memcpy and memmove take on aarch64 when src and dst differ mod 8 (it is right
+# for any n, and for co-aligned ones too): bytes to an 8-aligned dst, then each 8-byte chunk merged
+# from the two aligned source words it straddles ((lo >> 8k) | (hi << (64 - 8k)), k = the source's
+# offset in its word), then a byte tail. Every access is aligned, so it runs with the MMU off;
+# each word read holds a byte of src[0..n), so it stays on the source's pages. A store reaches no
+# source byte the pass still reads, so it is memmove's forward pass, and it gives memcpy the
+# forward byte loop's bytes for every dst <= src or dst >= src + 8. CHANGELOG [6.7.19]
+fn _mem_fwd_mis(dst, src, n): i64 {
     var i = 0;
+    while (i < n && ((dst + i) & 7) != 0) {
+        store8(dst + i, load8(src + i));
+        i = i + 1;
+    }
+    var last = n - 8;
+    if (i <= last) {
+        var k = (src + i) & 7;
+        if (k == 0) {
+            while (i <= last) {
+                store64(dst + i, load64(src + i));
+                i = i + 8;
+            }
+        } else {
+            var sh = k * 8;
+            var rs = 64 - sh;
+            var a = src + i - k;
+            var w = load64(a);
+            while (i <= last) {
+                a = a + 8;
+                var v = load64(a);
+                store64(dst + i, (w >> sh) | (v << rs));
+                w = v;
+                i = i + 8;
+            }
+        }
+    }
     while (i < n) {
         store8(dst + i, load8(src + i));
         i = i + 1;
@@ -67,10 +277,242 @@ fn memcpy(dst, src, n): i64 {
     return dst;
 }
 
-# Fill n bytes at dst with val.
-# See memcpy for why the x86 `rep stosb` asm is gone.
+# memmove's backward pass on aarch64 when src and dst differ mod 8 (dst inside (src, src + n)):
+# _mem_fwd_mis's mirror, from the end — bytes down to an 8-aligned dst + i, merged 8-byte chunks,
+# a byte head. Each store lands above every source byte still to be read. CHANGELOG [6.7.19]
+fn _mem_bwd_mis(dst, src, n): i64 {
+    var i = n;
+    while (i > 0 && ((dst + i) & 7) != 0) {
+        i = i - 1;
+        store8(dst + i, load8(src + i));
+    }
+    if (i >= 8) {
+        var k = (src + i) & 7;
+        if (k == 0) {
+            while (i >= 8) {
+                i = i - 8;
+                store64(dst + i, load64(src + i));
+            }
+        } else {
+            var sh = k * 8;
+            var rs = 64 - sh;
+            var a = src + i - k;
+            var v = load64(a);
+            while (i >= 8) {
+                i = i - 8;
+                a = a - 8;
+                var w = load64(a);
+                store64(dst + i, (w >> sh) | (v << rs));
+                v = w;
+            }
+        }
+    }
+    while (i > 0) {
+        i = i - 1;
+        store8(dst + i, load8(src + i));
+    }
+    return dst;
+}
+
+# Copy n bytes from src to dst. Returns dst; n <= 0 copies nothing. The ranges must not
+# overlap; use memmove when they may.
+#
+# Forward: a 1-, a 2- and a 4-byte step, each only if needed, to an 8-aligned dst, then 8-byte
+# chunks, then a 4-, a 2- and a 1-byte step for what is left; under 8 bytes only the byte loop
+# runs, so a tiny copy pays one compare for the chunks. Every store is aligned to its width, and
+# every load too when src and dst are equal mod 8. When they differ mod 8, aarch64 copies through
+# _mem_fwd_mis (aligned loads only): with the MMU off or on a Device mapping an unaligned access
+# faults there. x86 and cx never fault on alignment and keep the unaligned chunks (faster).
+# Pure cyrius, no asm: a per-target asm block (the old x86 `rep movsb`) was emitted unchanged by
+# the aarch64 backend and misaligned every instruction after it. A forward chunked copy leaves
+# the same bytes as a forward byte loop for every input, overlaps included, except when dst lies
+# 1-7 bytes above src: that case skips the chunks, so an overlapping call that worked by
+# accident still gives what it gave. CHANGELOG [6.7.19]
+fn memcpy(dst, src, n): i64 {
+    var i = 0;
+    if (n >= 8) {
+        var gap = dst - src;
+        if (gap <= 0 || gap >= 8) {
+            #ifdef CYRIUS_ARCH_AARCH64
+            # src and dst differ mod 8: the chunks below would load src unaligned (a fault there).
+            if ((gap & 7) != 0) { return _mem_fwd_mis(dst, src, n); }
+            #endif
+            if ((dst & 7) != 0) {
+                if ((dst & 1) != 0) {
+                    store8(dst, load8(src));
+                    i = 1;
+                }
+                if (((dst + i) & 2) != 0) {
+                    store16(dst + i, load16(src + i));
+                    i = i + 2;
+                }
+                if (((dst + i) & 4) != 0) {
+                    store32(dst + i, load32(src + i));
+                    i = i + 4;
+                }
+            }
+            var last = n - 8;
+            while (i <= last) {
+                store64(dst + i, load64(src + i));
+                i = i + 8;
+            }
+            if (i < n) {
+                if (((n - i) & 4) != 0) {
+                    store32(dst + i, load32(src + i));
+                    i = i + 4;
+                }
+                if (((n - i) & 2) != 0) {
+                    store16(dst + i, load16(src + i));
+                    i = i + 2;
+                }
+            }
+        }
+    }
+    while (i < n) {
+        store8(dst + i, load8(src + i));
+        i = i + 1;
+    }
+    return dst;
+}
+
+# Copy n bytes from src to dst, correct for ANY overlap of the two ranges: afterwards
+# dst[0..n) holds what src[0..n) held. Returns dst; n <= 0 copies nothing.
+# When dst lies inside (src, src + n) it copies from the end, otherwise from the start: a 1-, a 2-
+# and a 4-byte step, each only if needed, to an 8-aligned dst, then 8-byte chunks, then a 4-, a
+# 2- and a 1-byte step for what is left. Each piece is loaded whole before it is stored, and
+# every store lands on bytes the pass has already read (above the next load going down, below it
+# going up), so any distance is safe. Accesses are aligned as memcpy's, by the same rule: when src
+# and dst differ mod 8, aarch64 copies through _mem_bwd_mis / _mem_fwd_mis (aligned loads only).
+# Pure cyrius, as memcpy. CHANGELOG [6.7.19]
+fn memmove(dst, src, n): i64 {
+    if (n <= 0) { return dst; }
+    if (dst > src) {
+        if (dst < src + n) {
+            var i = n;
+            if (n >= 8) {
+                #ifdef CYRIUS_ARCH_AARCH64
+                # src and dst differ mod 8: the chunks would load src unaligned (memcpy's rule).
+                if (((dst - src) & 7) != 0) { return _mem_bwd_mis(dst, src, n); }
+                #endif
+                if (((dst + n) & 7) != 0) {
+                    if (((dst + n) & 1) != 0) {
+                        i = i - 1;
+                        store8(dst + i, load8(src + i));
+                    }
+                    if (((dst + i) & 2) != 0) {
+                        i = i - 2;
+                        store16(dst + i, load16(src + i));
+                    }
+                    if (((dst + i) & 4) != 0) {
+                        i = i - 4;
+                        store32(dst + i, load32(src + i));
+                    }
+                }
+                while (i >= 8) {
+                    i = i - 8;
+                    store64(dst + i, load64(src + i));
+                }
+                if (i > 0) {
+                    if ((i & 4) != 0) {
+                        i = i - 4;
+                        store32(dst + i, load32(src + i));
+                    }
+                    if ((i & 2) != 0) {
+                        i = i - 2;
+                        store16(dst + i, load16(src + i));
+                    }
+                }
+            }
+            while (i > 0) {
+                i = i - 1;
+                store8(dst + i, load8(src + i));
+            }
+            return dst;
+        }
+    }
+    var j = 0;
+    if (n >= 8) {
+        #ifdef CYRIUS_ARCH_AARCH64
+        # src and dst differ mod 8: the chunks would load src unaligned (memcpy's rule).
+        if (((dst - src) & 7) != 0) { return _mem_fwd_mis(dst, src, n); }
+        #endif
+        if ((dst & 7) != 0) {
+            if ((dst & 1) != 0) {
+                store8(dst, load8(src));
+                j = 1;
+            }
+            if (((dst + j) & 2) != 0) {
+                store16(dst + j, load16(src + j));
+                j = j + 2;
+            }
+            if (((dst + j) & 4) != 0) {
+                store32(dst + j, load32(src + j));
+                j = j + 4;
+            }
+        }
+        var last = n - 8;
+        while (j <= last) {
+            store64(dst + j, load64(src + j));
+            j = j + 8;
+        }
+        if (j < n) {
+            if (((n - j) & 4) != 0) {
+                store32(dst + j, load32(src + j));
+                j = j + 4;
+            }
+            if (((n - j) & 2) != 0) {
+                store16(dst + j, load16(src + j));
+                j = j + 2;
+            }
+        }
+    }
+    while (j < n) {
+        store8(dst + j, load8(src + j));
+        j = j + 1;
+    }
+    return dst;
+}
+
+# Fill n bytes at dst with the low byte of val. Returns dst; n <= 0 fills nothing.
+# A 1-, a 2- and a 4-byte step, each only if needed, to an 8-aligned dst, then 8-byte stores of
+# that byte repeated eight times, then a 4-, a 2- and a 1-byte step; under 8 bytes only the byte
+# loop runs. Every
+# store is aligned to its width, so memset works on aarch64 Device memory, incl. a bare-metal
+# image before its MMU is on. Pure cyrius for memcpy's reason. CHANGELOG [6.7.19]
 fn memset(dst, val, n): i64 {
     var i = 0;
+    if (n >= 8) {
+        var w = (val & 255) * 0x0101010101010101;
+        if ((dst & 7) != 0) {
+            if ((dst & 1) != 0) {
+                store8(dst, val);
+                i = 1;
+            }
+            if (((dst + i) & 2) != 0) {
+                store16(dst + i, w);
+                i = i + 2;
+            }
+            if (((dst + i) & 4) != 0) {
+                store32(dst + i, w);
+                i = i + 4;
+            }
+        }
+        var last = n - 8;
+        while (i <= last) {
+            store64(dst + i, w);
+            i = i + 8;
+        }
+        if (i < n) {
+            if (((n - i) & 4) != 0) {
+                store32(dst + i, w);
+                i = i + 4;
+            }
+            if (((n - i) & 2) != 0) {
+                store16(dst + i, w);
+                i = i + 2;
+            }
+        }
+    }
     while (i < n) {
         store8(dst + i, val);
         i = i + 1;
@@ -78,29 +520,90 @@ fn memset(dst, val, n): i64 {
     return dst;
 }
 
-# Find first occurrence of byte c in first n bytes. Returns offset or -1.
+# Find first occurrence of byte c in first n bytes. Returns offset or -1 (n <= 0: -1).
+#
+# A word at a time, one path on every target: the 8-aligned words from the one holding s, each XORed
+# with c in every byte so a byte equal to c reads 0, the bytes before s forced non-zero, strlen's zero
+# test, and the index of the lowest flag (a true match) by a multiply. A word is read only while it
+# holds a byte below s + n and no match came before it, so every load is an aligned word holding a byte
+# the byte loop read — no page, and no MMU-off access, is new; a hit at or past n is no hit. c outside
+# 0..255 matches no byte: -1 at once, the byte loop's answer without its scan. CHANGELOG [6.7.21]
 fn memchr(s: cstring, c, n): i64 {
-    for (var i = 0; i < n; i = i + 1) {
-        if (load8(s + i) == c) { return i; }
+    if (n <= 0) { return 0 - 1; }
+    if (c < 0 || c > 255) { return 0 - 1; }
+    var lo = 0x0101010101010101;
+    var hi = 0x8080808080808080;
+    var cc = c * lo;
+    var a = s & (0 - 8);
+    var x = (load64(a) ^ cc) | ((1 << ((s & 7) << 3)) - 1);
+    while (((x - lo) & ~x & hi) == 0) {
+        a = a + 8;
+        if (a - s >= n) { return 0 - 1; }
+        x = load64(a) ^ cc;
     }
-    return 0 - 1;
+    var z = (x - lo) & ~x & hi;
+    var m = 0x0001020304050607;
+    var r = a - s + ((((z & (0 - z)) >> 7) * m) >> 56);
+    if (r >= n) { return 0 - 1; }
+    return r;
 }
 
-# Find first occurrence of byte c in null-terminated string. Returns offset or -1.
-fn strchr(s: cstring, c): i64 {
-    var i: i64 = 0;
-    while (load8(s + i) != 0) {
+# memchr for a hit that may well be near (str_index_of's): the first 8 bytes one at a time, then memchr
+# from there; the same answers. memchr's word scan costs about twice a byte loop for a hit in its first
+# bytes (x86, load 17: 18 against 9 ns) and far less for a far one, so a near hit pays the byte loop's
+# cost and a far one memchr's. Past the first 8 bytes every read is memchr's: an aligned word holding a
+# byte of [s, s + n), so no page beyond the range is touched, but the last such word can hold up to 7
+# bytes past its end, and those are read. CHANGELOG [6.7.21]
+fn _mem_chr8(s, c, n): i64 {
+    var lim = n;
+    if (lim > 8) { lim = 8; }
+    var i = 0;
+    while (i < lim) {
         if (load8(s + i) == c) { return i; }
         i = i + 1;
     }
+    if (i >= n) { return 0 - 1; }
+    var r = memchr(s + i, c, n - i);
+    if (r < 0) { return 0 - 1; }
+    return i + r;
+}
+
+# Find first occurrence of byte c in null-terminated string. Returns offset or -1; c == 0 is -1 (the
+# NUL is never a match), as is c outside 0..255.
+#
+# memchr's word scan with the NUL and c tested in the same word: the lowest flag of the two zero tests
+# OR'd is the first NUL or the first c (each test's lowest flag is a true zero, and a false flag lies
+# above its own test's lowest), and the byte there says which. Aligned words holding bytes of the
+# string only, on every target. CHANGELOG [6.7.21]
+fn strchr(s: cstring, c): i64 {
+    if (c <= 0 || c > 255) { return 0 - 1; }
+    var lo = 0x0101010101010101;
+    var hi = 0x8080808080808080;
+    var cc = c * lo;
+    var a = s & (0 - 8);
+    var lm = (1 << ((s & 7) << 3)) - 1;
+    var w = load64(a);
+    var v = w | lm;
+    var x = (w ^ cc) | lm;
+    while (((((v - lo) & ~v) | ((x - lo) & ~x)) & hi) == 0) {
+        a = a + 8;
+        v = load64(a);
+        x = v ^ cc;
+    }
+    var z = (((v - lo) & ~v) | ((x - lo) & ~x)) & hi;
+    var m = 0x0001020304050607;
+    var r = a - s + ((((z & (0 - z)) >> 7) * m) >> 56);
+    if (load8(s + r) == c) { return r; }
     return 0 - 1;
 }
 
-# Print a decimal number to stdout
-fn print_num(n: i64): i64 {
+# print_num / println_int: the digits of `n` end at byte 22 of a local buffer whose byte 23 is a
+# newline; one write sends them, with the newline when `nl` is 1. CHANGELOG [6.7.22]
+fn _print_dec(n, nl): i64 {
     var pbuf[24];
-    var pi: i64 = 23;
+    var pi: i64 = 22;
     var neg: i64 = 0;
+    store8(&pbuf + 23, 10);
     # i64::MIN — see lib/fmt.cyr:fmt_int. `0 - n` is a no-op there, so the old
     # `n > 0` loop emitted zero digits and this printed a bare "-". CHANGELOG [6.5.8]
     if (n < 0) { neg = 1; }
@@ -113,28 +616,45 @@ fn print_num(n: i64): i64 {
         n = n / 10;
     }
     if (neg == 1) { store8(&pbuf + pi, 45); pi = pi - 1; }
-    syscall(1, 1, &pbuf + pi + 1, 23 - pi);
+    syscall(1, 1, &pbuf + pi + 1, 22 - pi + nl);
+    return 0;
+}
+
+# Print a decimal number to stdout
+fn print_num(n: i64): i64 {
+    return _print_dec(n, 0);
+}
+
+# The `n` bytes at `s` and a newline on stdout (internal, not `private`: println and lib/str.cyr's
+# str_println call it). A line that fits the 256-byte buffer with its newline is ONE write: as two,
+# it cost a second syscall and another process writing to the same output could land between the
+# text and its newline. A longer line is the text, then the newline. CHANGELOG [6.7.22]
+fn _print_line(s, n): i64 {
+    if (n < 0 || n > 255) {
+        syscall(1, 1, s, n);
+        syscall(1, 1, "\n", 1);
+        return 0;
+    }
+    var line[256];
+    memcpy(&line, s, n);
+    store8(&line + n, 10);
+    syscall(1, 1, &line, n + 1);
     return 0;
 }
 
 # Print string + newline to stdout
 fn println(s: cstring): i64 {
-    var len = strlen(s);
-    syscall(1, 1, s, len);
-    syscall(1, 1, "\n", 1);
-    return 0;
+    return _print_line(s, strlen(s));
 }
 
 # v5.10.5 overload-dispatch target: `println(n: i64)` routes
 # here via PARSE_FNCALL when the arg is i64-typed (annotated
 # `: i64` local/global, or the result of an `: i64`-annotated
-# fn call like `strlen(...)`). Body is `print_num` + newline —
-# gives the dispatch a concrete symbol to land on. Mirrors
-# the v5.10.3 `println_str` pattern.
+# fn call like `strlen(...)`). Body is `print_num` + newline, in
+# one write — gives the dispatch a concrete symbol to land on.
+# Mirrors the v5.10.3 `println_str` pattern.
 fn println_int(n: i64): i64 {
-    print_num(n);
-    syscall(1, 1, "\n", 1);
-    return 0;
+    return _print_dec(n, 1);
 }
 
 # Parse null-terminated decimal string to integer
@@ -155,19 +675,37 @@ fn atoi(s: cstring): i64 {
     return result;
 }
 
-# Find substring in string. Returns index or -1.
-# Both args are null-terminated C strings.
-fn strstr(haystack: cstring, needle: cstring): i64 {
-    var hlen = strlen(haystack);
-    var nlen = strlen(needle);
-    if (nlen > hlen) { return 0 - 1; }
-    if (nlen == 0) { return 0; }
+# The one substring searcher (internal, not `private`: strstr, lib/str.cyr's searchers, find_all and
+# str_replace call it): the index of the first nn bytes at h that equal the nn bytes at nd, within
+# the hn bytes at h; -1 when there are none or nn > hn; 0 for nn <= 0 (an empty needle is found at
+# once). A position whose byte is the needle's first is a candidate and memeq tests the rest; past a
+# position that is not, memchr finds the next candidate a word at a time. Through 6.7.20 memeq ran
+# at every position. Every word read (memchr's, memeq's) is an aligned word (or, on x86 / cx / PE,
+# an in-page word) holding a byte of [h, h + hn) or [nd, nd + nn), so no page beyond the ranges is
+# touched; bytes beside the ranges in those words are read. CHANGELOG [6.7.21]
+fn _mem_find(h, hn, nd, nn): i64 {
+    if (nn > hn) { return 0 - 1; }
+    if (nn <= 0) { return 0; }
+    var c = load8(nd);
+    var last = hn - nn;
     var i = 0;
-    while (i <= hlen - nlen) {
-        if (memeq(haystack + i, needle, nlen) == 1) { return i; }
+    while (i <= last) {
+        if (load8(h + i) != c) {
+            # Not a candidate: the next one by memchr (a dense first byte never calls it).
+            var r = memchr(h + i + 1, c, last - i);
+            if (r < 0) { return 0 - 1; }
+            i = i + 1 + r;
+        }
+        if (memeq(h + i + 1, nd + 1, nn - 1) == 1) { return i; }
         i = i + 1;
     }
     return 0 - 1;
+}
+
+# Find substring in string. Returns index or -1 (an empty needle: 0).
+# Both args are null-terminated C strings. Through _mem_find. CHANGELOG [6.7.21]
+fn strstr(haystack: cstring, needle: cstring): i64 {
+    return _mem_find(haystack, strlen(haystack), needle, strlen(needle));
 }
 
 # ================================================================

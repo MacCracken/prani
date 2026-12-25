@@ -55,10 +55,10 @@
 #                                     test_zero_duration_synthesis asserts an
 #                                     EMPTY buffer, not an error.
 #   num_samples    [0, VEC_CAP_MAX]   ranged in f64 BEFORE the cast, because the
-#                                     result is ONE vec: past VEC_CAP_MAX (2^28,
-#                                     ~101 min at 44.1 kHz) a push is a process
-#                                     exit, and f64_to saturates an overflowing
-#                                     product to i64::MAX, past any floor check.
+#                                     result is ONE vec, which holds no more
+#                                     (2^28, ~101 min at 44.1 kHz), and f64_to
+#                                     saturates an overflowing product to
+#                                     i64::MAX, past any floor check.
 #                                     Longer renders go through stream_new.
 #   voc            [0, PRANI_VOC_COUNT)      the Rust enum could not hold anything
 #   intent         [0, PRANI_INTENT_COUNT)   else; the int tags can.
@@ -81,10 +81,7 @@
 # ================================================================
 # Non-integer literal constants (IEEE-754 hex; decimals in comments).
 # ================================================================
-# prani:real-source
 #ifdef PRANI_F32
-#ifdef PRANI_F32
-
 var PR_V_0_3   = 0x3E99999A;           # 0.3
 var PR_V_1_2   = 0x3F99999A;           # 1.2
 var PR_V_0_5   = 0x3F000000;           # 0.5
@@ -725,7 +722,7 @@ fn crvoice_formant_transition_contour(voc, species) {
 # CAT_MEOW_HOWL keyframes (verbatim from the oracle static table).
 #must_use
 fn crvoice_make_cat_meow_howl() {
-    var kf = prani_vec_new();
+    var kf = prani_vec_with_capacity(3 * 8);   # 3 keyframes of 8 slots
     if (kf < 0) { return kf; }   # PRANI_ERR_ALLOC (2.2.0)
     # (0.0, [400,2000,3500], [150,200,250], 0.8)
     if (crvoice_keyframe_push(kf, 0,
@@ -748,7 +745,7 @@ fn crvoice_make_cat_meow_howl() {
 # WOLF_HOWL keyframes (verbatim from the oracle static table).
 #must_use
 fn crvoice_make_wolf_howl() {
-    var kf = prani_vec_new();
+    var kf = prani_vec_with_capacity(4 * 8);   # 4 keyframes of 8 slots
     if (kf < 0) { return kf; }   # PRANI_ERR_ALLOC (2.2.0)
     # (0.0, [420,1250,2100], [100,120,150], 0.0)
     if (crvoice_keyframe_push(kf, 0,
@@ -1162,10 +1159,10 @@ fn crvoice_vocalize_with_intent(self, voc, intent, sample_rate, duration) {
     var f0 = pr_mul(eff_f0, IntentModifiers_pitch_scale(modifiers));
     var effective_duration = pr_mul(duration, IntentModifiers_duration_scale(modifiers));
     # num_samples = (effective_duration * sample_rate) as usize -- ranged BEFORE
-    # the cast, because the result is one vec. Past VEC_CAP_MAX the render ends in
-    # a process exit, minutes in. A finite duration can also overflow the product
-    # (1e305 s at 44100 Hz; 1e35 s in the f32 build), and since
-    # cyrius 6.6.8 f64_to turns that into i64::MAX, which a floor check walks past.
+    # the cast, because the result is one vec, and no vec holds more than VEC_CAP_MAX.
+    # A finite duration can also overflow the product (1e305 s at 44100 Hz; 1e35 s in
+    # the f32 build), and since cyrius 6.6.8 f64_to turns that into i64::MAX, which a
+    # floor check walks past.
     var raw_samples = pr_mul(effective_duration, sample_rate);
     if (prani_buffer_count_ok(raw_samples) == 0) { return PRANI_ERR_INVALID_VOCALIZATION; }
     var num_samples = pr_to(raw_samples);
@@ -1233,7 +1230,9 @@ fn crvoice_vocalize_with_intent(self, voc, intent, sample_rate, duration) {
     # allocating a SynthesisOptions per iteration.
     var block_size = pr_to(pr_mul(sample_rate, PR_V_0_02));
     if (block_size < 1) { block_size = 1; }
-    var samples = prani_vec_new();
+    # The first block that renders sizes it (below), so a call refused there keeps no
+    # output buffer.
+    var samples = prani_vec_with_capacity(0);
     if (samples < 0) { return samples; }   # PRANI_ERR_ALLOC (2.2.0)
 
     # syringeal source-filter coupling precomputes (species F1..F3 / B1..B3)
@@ -1252,7 +1251,8 @@ fn crvoice_vocalize_with_intent(self, voc, intent, sample_rate, duration) {
     # one reusable SynthesisOptions for the whole block loop (see below)
     var options = crtract_options_default();
     if (prani_is_err(options) == 1) { return options; }   # PRANI_ERR_ALLOC (2.2.0)
-    var block_buf = prani_vec_new();   # 2.0.9: reused by every block below
+    # 2.0.9: reused by every block below. The first render sizes it: no block is longer.
+    var block_buf = prani_vec_with_capacity(0);
     if (block_buf < 0) { return block_buf; }
 
     # 2.2.0: the formant-blend storage is allocated ONCE here and rewritten per
@@ -1266,20 +1266,20 @@ fn crvoice_vocalize_with_intent(self, voc, intent, sample_rate, duration) {
     if (formant_contour != 0) {
         fb_buf = prani_alloc(sizeof(FormantBlend));
         if (fb_buf < 0) { return fb_buf; }
-        tf = prani_vec_new();
+        tf = prani_vec_with_capacity(3);
         if (tf < 0) { return tf; }
         if (prani_vec_push_zeros(tf, 3) < 0) { return PRANI_ERR_ALLOC; }
-        tb = prani_vec_new();
+        tb = prani_vec_with_capacity(3);
         if (tb < 0) { return tb; }
         if (prani_vec_push_zeros(tb, 3) < 0) { return PRANI_ERR_ALLOC; }
     }
     var ctf = 0;
     var ctb = 0;
     if (is_syringeal == 1) {
-        ctf = prani_vec_new();
+        ctf = prani_vec_with_capacity(3);
         if (ctf < 0) { return ctf; }
         if (prani_vec_push_zeros(ctf, 3) < 0) { return PRANI_ERR_ALLOC; }
-        ctb = prani_vec_new();
+        ctb = prani_vec_with_capacity(3);
         if (ctb < 0) { return ctb; }
         if (prani_vec_push_zeros(ctb, 3) < 0) { return PRANI_ERR_ALLOC; }
         # the bandwidths never change across blocks
@@ -1350,6 +1350,12 @@ fn crvoice_vocalize_with_intent(self, voc, intent, sample_rate, duration) {
         # reads the buffer after this line and reuse is safe.
         var block = crtract_synthesize_into(tract, block_f0, block_len, options, block_buf);
         if (prani_is_err(block) == 1) { return block; }
+        # 2.4.0: the length is known, so the output is allocated once, at that length.
+        # Through 2.3.3 it doubled its way up from 16 slots and kept every smaller copy.
+        if (rendered == 0) {
+            var room = prani_vec_reserve(samples, num_samples);
+            if (room < 0) { return room; }   # PRANI_ERR_ALLOC (2.2.0)
+        }
         var ext_rc = prani_vec_extend(samples, block);   # samples.extend_from_slice(&block)
         if (prani_is_err(ext_rc) == 1) { return ext_rc; }
         rendered = rendered + block_len;
@@ -1500,6 +1506,3 @@ fn crvoice_voc_is_howl_or_whine(voc) {
     if (voc == PRANI_VOC_WHINE) { return 1; }
     return 0;
 }
-
-# prani:real-source-end
-#endif

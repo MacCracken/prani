@@ -17,10 +17,7 @@
 # ================================================================
 # Float constants (IEEE-754 hex bit patterns; decimals in comments).
 # ================================================================
-# prani:real-source
 #ifdef PRANI_F32
-#ifdef PRANI_F32
-
 var PRE_NEG_1_0  = 0xBF800000;           # -1.0  (valence clamp lo)
 var PRE_1_0      = 0x3F800000;           #  1.0  (valence/arousal clamp hi; pitch base)
 var PRE_0_0      = 0x00000000;           #  0.0  (arousal clamp lo; neutral valence; no breath)
@@ -204,6 +201,8 @@ fn emotion_arousal(self) {
 # The hold is sound only for a convex blend, 0 <= s <= 1. A smoothing outside that
 # (a raw setter's: update cannot refuse it) is blended as it is, so the state
 # leaves its range and the guards report it (tests/emotion.tcyr, input-range guards).
+# A NaN v or t leaves r NaN, for the same guards: neither compare below is true of it,
+# so it is returned. The bounds do not show it, since pr_min and pr_max ignore a NaN.
 #must_use
 fn emotion_blend(v, t, s) {
     #ifdef PRANI_F32
@@ -631,6 +630,3 @@ fn emotion_evaluate_write(self, out) {
     PrEmotionOut_set_breathiness_delta(out, breath);
     return out;
 }
-
-# prani:real-source-end
-#endif

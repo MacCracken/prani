@@ -85,11 +85,9 @@ fn str_print(s: Str): i64 {
     return 0;
 }
 
-# Print Str + newline
+# Print Str + newline (lib/string.cyr's _print_line: one write up to 255 bytes, CHANGELOG [6.7.22])
 fn str_println(s: Str): i64 {
-    str_print(s);
-    syscall(1, 1, "\n", 1);
-    return 0;
+    return _print_line(load64(s), load64(s + 8));
 }
 
 # v5.10.3 overload-dispatch target: `println(s: Str)` routes
@@ -111,59 +109,100 @@ fn println_str(s: Str): i64 {
 # which is RFC-compliant for UTF-8 strings (§8.1: JSON text
 # SHALL be encoded in UTF-8 by default).
 #
-# PP_DERIVE Serialize uses this as the canonical Str-field
-# emit target — pre-v5.10.8 the codegen called
-# `str_builder_add_cstr(sb, str_data(load64(...)))` which
-# passes raw bytes through, producing invalid JSON for any
-# string carrying user input or kernel-audit text. Closes
-# the agnosys 1.1.12 follow-up "JSON escaping" item filed
-# at v5.10.7.
+# `#derive(Serialize)` writes every Str field through it,
+# so a string holding `"`, `\` or a control byte is valid
+# JSON (the derive passed the raw bytes before). CHANGELOG
+# [5.10.8]
+#
+# A 0 `s` is JSON `null`, as a NULL is for str_builder_add_json_cstr: a
+# `#derive(Serialize)` Str field a document lacked is 0, and the escaper read
+# str_data(0) (SIGSEGV). issues/2026-11-11-derive-writer-faults-on-a-zero-str-
+# field.md, CHANGELOG [6.7.19]
 fn str_builder_add_json_str(sb, s: Str): i64 {
-    str_builder_putc(sb, 34);                # opening "
+    if (str_builder_add_json_str_a(_sb_owner(sb), sb, s) != 0) { _sb_alloc_failed(); }
+    return 0;
+}
+
+# 6.7.21 — str_builder_add_json_str through `a`: 0, or -1 with the builder unchanged when the grow
+# is refused (the plain form ends the process there; pramana and bodh reserved the room by hand,
+# and the derive writer had no way to report it). The escaped length is counted first and the room
+# taken in one grow, so a refusal leaves no half-written string. The bytes are the plain form's.
+fn str_builder_add_json_str_a(a, sb, s: Str): i64 {
+    if (s == 0) { return str_builder_add_cstr_a(a, sb, "null"); }
     var data = str_data(s);
     var slen = str_len(s);
+    var need = 2;
     var ji = 0;
     while (ji < slen) {
-        var bc = load8(data + ji);
-        if (bc == 34) {                      # "  → \"
-            str_builder_putc(sb, 92);
-            str_builder_putc(sb, 34);
-        } else { if (bc == 92) {              # \  → \\
-                str_builder_putc(sb, 92);
-                str_builder_putc(sb, 92);
-            } else { if (bc == 8) {               # \b → \b
-                    str_builder_putc(sb, 92);
-                    str_builder_putc(sb, 98);
-                } else { if (bc == 9) {               # \t → \t
-                        str_builder_putc(sb, 92);
-                        str_builder_putc(sb, 116);
-                    } else { if (bc == 10) {              # \n → \n
-                            str_builder_putc(sb, 92);
-                            str_builder_putc(sb, 110);
-                        } else { if (bc == 12) {              # \f → \f
-                                str_builder_putc(sb, 92);
-                                str_builder_putc(sb, 102);
-                            } else { if (bc == 13) {              # \r → \r
-                                    str_builder_putc(sb, 92);
-                                    str_builder_putc(sb, 114);
-                                } else { if (bc < 32) {               # other ctl → \u00XX
-                                        str_builder_putc(sb, 92);
-                                        str_builder_putc(sb, 117);
-                                        str_builder_putc(sb, 48);
-                                        str_builder_putc(sb, 48);
-                                        var hi = (bc >> 4) & 0xF;
-                                        var lo = bc & 0xF;
-                                        if (hi < 10) { str_builder_putc(sb, 48 + hi); }
-                                        else { str_builder_putc(sb, 87 + hi); }
-                                        if (lo < 10) { str_builder_putc(sb, 48 + lo); }
-                                        else { str_builder_putc(sb, 87 + lo); }
-                                    } else {                              # 0x20..0xFF → verbatim
-                                        str_builder_putc(sb, bc);
-                                    } } } } } } } }
+        need = need + _sb_json_width(load8(data + ji));
         ji = ji + 1;
     }
-    str_builder_putc(sb, 34);                # closing "
+    if (_sb_grow_a(a, sb, need) != 0) { return 0 - 1; }
+    var d = load64(sb) + load64(sb + 8);
+    store8(d, 34);                           # opening "
+    var o = 1;
+    ji = 0;
+    while (ji < slen) {
+        var bc = load8(data + ji);
+        if (_sb_json_width(bc) == 1) {
+            store8(d + o, bc);               # 0x20..0xFF but " and \ : verbatim
+            o = o + 1;
+        } else {
+            o = o + _sb_json_esc(d + o, bc);
+        }
+        ji = ji + 1;
+    }
+    store8(d + o, 34);                       # closing "
+    store64(sb + 8, load64(sb + 8) + o + 1);
     return 0;
+}
+
+# The bytes `bc` takes inside a JSON string (RFC 8259 §7): 1 verbatim (0x20..0xFF but `"` and
+# `\`), 2 for `"`, `\` and the five named controls (\b \t \n \f \r), 6 for any other control
+# (\u00XX). CHANGELOG [6.7.21]
+fn _sb_json_width(bc): i64 {
+    if (bc >= 32) {
+        if (bc == 34) { return 2; }
+        if (bc == 92) { return 2; }
+        return 1;
+    }
+    if (bc == 8) { return 2; }
+    if (bc == 9) { return 2; }
+    if (bc == 10) { return 2; }
+    if (bc == 12) { return 2; }
+    if (bc == 13) { return 2; }
+    return 6;
+}
+
+# Write the escape of `bc` (a byte _sb_json_width does not pass verbatim) at `d`: `\"` `\\` `\b`
+# `\t` `\n` `\f` `\r`, else `\u00XX` in lowercase hex. Returns the bytes written (2 or 6).
+# CHANGELOG [6.7.21]
+fn _sb_json_esc(d, bc): i64 {
+    store8(d, 92);
+    var e = 0;
+    if (bc == 34) { e = 34; }
+    if (bc == 92) { e = 92; }
+    if (bc == 8) { e = 98; }
+    if (bc == 9) { e = 116; }
+    if (bc == 10) { e = 110; }
+    if (bc == 12) { e = 102; }
+    if (bc == 13) { e = 114; }
+    if (e != 0) {
+        store8(d + 1, e);
+        return 2;
+    }
+    store8(d + 1, 117);
+    store8(d + 2, 48);
+    store8(d + 3, 48);
+    store8(d + 4, _sb_hex_digit((bc >> 4) & 0xF));
+    store8(d + 5, _sb_hex_digit(bc & 0xF));
+    return 6;
+}
+
+# The lowercase hex digit of `v` (0..15). CHANGELOG [6.7.21]
+fn _sb_hex_digit(v): i64 {
+    if (v < 10) { return 48 + v; }
+    return 87 + v;
 }
 
 # 6.7.10 — a C string (NUL-terminated) as a JSON value: `null` for a NULL pointer, else its bytes
@@ -173,11 +212,18 @@ fn str_builder_add_json_str(sb, s: Str): i64 {
 # passed by ADDRESS (`&t`): a `Str` local passed by name reaches an `s: Str` parameter as its
 # data word (issues/archived/2026-10-12-inline-str-local-passed-to-str-param-wrong-value.md). CHANGELOG [6.7.10]
 fn str_builder_add_json_cstr(sb, p): i64 {
-    if (p == 0) { return str_builder_add_cstr(sb, "null"); }
+    if (str_builder_add_json_cstr_a(_sb_owner(sb), sb, p) != 0) { _sb_alloc_failed(); }
+    return 0;
+}
+
+# 6.7.21 — str_builder_add_json_cstr through `a`: 0, or -1 with the builder unchanged when the grow
+# is refused (the plain form ends the process there). The bytes are the plain form's.
+fn str_builder_add_json_cstr_a(a, sb, p): i64 {
+    if (p == 0) { return str_builder_add_cstr_a(a, sb, "null"); }
     var t[16];
     store64(&t, p);
     store64(&t + 8, strlen(p));
-    return str_builder_add_json_str(sb, &t);
+    return str_builder_add_json_str_a(a, sb, &t);
 }
 
 # The value of the four hex digits at `p` (0-9 a-f A-F), or -1 when one is not a hex digit.
@@ -301,17 +347,22 @@ fn str_eq(a: Str, b: Str): i64 {
 
 # v5.8.35 — Allocator-as-first-arg variant of str_cat. Allocates
 # both the concatenated data buffer AND the Str header via `alloc`.
-# Returns 0 on OOM (either allocation). The header points into the
-# fresh buffer — caller owns both.
+# Returns 0 on OOM (either allocation; a refused header gives the
+# buffer back). The header points into the fresh buffer — caller
+# owns both, so two empty Strs give a clone of an empty one: their
+# zero-byte buffer is always refused (the answer was 0, and the next
+# str_len faulted), and a literal's "" is no block to free.
+# CHANGELOG [6.7.22]
 fn str_cat_a(alloc, x: Str, y: Str): Str {
     var la = load64(x + 8);
     var lb = load64(y + 8);
     var newlen = la + lb;
+    if (newlen == 0) { return str_clone_a(alloc, x); }
     var buf = alloc_via(alloc, newlen);
     if (buf == 0) { return 0; }
     memcpy(buf, load64(x), la);
     memcpy(buf + la, load64(y), lb);
-    return str_new_a(alloc, buf, newlen);
+    return _str_own_a(alloc, buf, newlen);
 }
 
 # Concatenate two Strs (allocates new). v5.8.35 wrapper —
@@ -336,14 +387,15 @@ fn str_sub(s: Str, start, len): Str {
 
 # v5.8.35 — Allocator-as-first-arg variant of str_clone. Allocates
 # a fresh `slen + 1` byte buffer (null-terminated) AND the 16-byte
-# Str header via `a`. Returns 0 on OOM.
+# Str header via `a`. Returns 0 on OOM (a refused header gives the
+# buffer back).
 fn str_clone_a(a, s: Str): Str {
     var slen = str_len(s);
     var buf = alloc_via(a, slen + 1);
     if (buf == 0) { return 0; }
     memcpy(buf, str_data(s), slen);
     store8(buf + slen, 0);
-    return str_new_a(a, buf, slen);
+    return _str_own_a(a, buf, slen);
 }
 
 # Clone a Str (deep copy — new buffer). v5.8.35 wrapper.
@@ -351,19 +403,10 @@ fn str_clone(s: Str): Str {
     return str_clone_a(default_alloc(), s);
 }
 
-# Check if Str contains needle Str
+# Check if Str contains needle Str (lib/string.cyr's _mem_find, CHANGELOG [6.7.21])
 fn str_contains(s: Str, needle: Str): i64 {
-    var slen = str_len(s);
-    var nlen = str_len(needle);
-    if (nlen > slen) { return 0; }
-    var sd = str_data(s);
-    var nd = str_data(needle);
-    var ci = 0;
-    while (ci <= slen - nlen) {
-        if (memeq(sd + ci, nd, nlen) == 1) { return 1; }
-        ci = ci + 1;
-    }
-    return 0;
+    if (_mem_find(str_data(s), str_len(s), str_data(needle), str_len(needle)) < 0) { return 0; }
+    return 1;
 }
 
 # Check if Str starts with prefix Str
@@ -381,26 +424,20 @@ fn str_ends_with(s: Str, suffix: Str): i64 {
     return memeq(str_data(s) + slen - xlen, str_data(suffix), xlen);
 }
 
-# Find first occurrence of byte in Str, return index or -1
+# Find first occurrence of byte in Str, return index or -1 (lib/string.cyr's _mem_chr8: bytes, then
+# memchr's words; CHANGELOG [6.7.21])
 fn str_index_of(s: Str, ch): i64 {
-    var slen = str_len(s);
-    var sd = str_data(s);
-    var fi = 0;
-    while (fi < slen) {
-        if (load8(sd + fi) == ch) { return fi; }
-        fi = fi + 1;
-    }
-    return 0 - 1;
+    return _mem_chr8(str_data(s), ch, str_len(s));
 }
 
 # v5.8.35 — Allocator-as-first-arg variant of str_from_int. Allocates
 # a 24-byte format buffer + the 16-byte Str header via `a`. Returns 0
-# on OOM.
+# on OOM (a refused header gives the buffer back).
 fn str_from_int_a(a, n): Str {
     var buf = alloc_via(a, 24);
     if (buf == 0) { return 0; }
     var blen = fmt_int_buf(n, buf);
-    return str_new_a(a, buf, blen);
+    return _str_own_a(a, buf, blen);
 }
 
 # Convert integer to Str. v5.8.35 wrapper.
@@ -459,7 +496,8 @@ fn str_trim(s: Str): Str {
 
 # v5.8.43 — Allocator-as-first-arg variant of str_split. Routes
 # the result vec, every per-part Str header, AND any vec grow
-# allocations through `a`. Returns 0 on OOM at any step.
+# allocations through `a`. Returns 0 on OOM at any step, every part
+# made so far and the vec given back to `a` first (CHANGELOG [6.7.21]).
 #
 # Runtime separator dispatch (v5.10.43 — fixes the long-standing
 # str_split sep-treated-as-pointer bug filed at
@@ -496,20 +534,33 @@ fn str_split_a(a, s: Str, sep): i64 {
     var start = 0;
     var si = 0;
     if (sep < 256) {
-        # BYTE path — pre-v5.10.43 behavior preserved.
+        # BYTE path — pre-v5.10.43 behavior preserved. One running byte loop with no per-field setup
+        # (short fields are the common case); a field that has gone `thr` bytes (8 at first) without
+        # the separator hands the rest of its scan to memchr's words. memchr's fixed cost (a call, its
+        # masks) is about what this loop spends on ~10 bytes, so a hand-off whose hit lands within 16
+        # bytes was a loss: `thr` then doubles (7, 15, 31, ...), and fields just past it go back to
+        # this loop. `lim` (start + thr) keeps the loop's test to one compare. CHANGELOG [6.7.21]
+        var thr = 7;
+        var lim = 7;
         while (si < slen) {
             if (load8(sd + si) == sep) {
-                var part = str_new_a(a, sd + start, si - start);
-                if (part == 0) { return 0; }
-                if (vec_push_a(a, parts, part) != 0) { return 0; }
+                if (_str_split_push_a(a, parts, sd + start, si - start) != 0) {
+                    return _str_split_drop_a(a, parts);
+                }
                 start = si + 1;
+                lim = start + thr;
+            } elif (si >= lim) {
+                var far = memchr(sd + si + 1, sep, slen - si - 1);
+                if (far < 0) { break; }
+                if (far < 16) { thr = thr + thr + 1; }
+                si = si + far;
             }
             si = si + 1;
         }
         if (start <= slen) {
-            var tail = str_new_a(a, sd + start, slen - start);
-            if (tail == 0) { return 0; }
-            if (vec_push_a(a, parts, tail) != 0) { return 0; }
+            if (_str_split_push_a(a, parts, sd + start, slen - start) != 0) {
+                return _str_split_drop_a(a, parts);
+            }
         }
         return parts;
     }
@@ -518,33 +569,48 @@ fn str_split_a(a, s: Str, sep): i64 {
     var sepd = str_data(sep);
     # Empty-sep no-op: return the whole input as one part.
     if (seplen == 0) {
-        var only = str_new_a(a, sd, slen);
-        if (only == 0) { return 0; }
-        if (vec_push_a(a, parts, only) != 0) { return 0; }
+        if (_str_split_push_a(a, parts, sd, slen) != 0) {
+            return _str_split_drop_a(a, parts);
+        }
         return parts;
     }
-    while (si + seplen <= slen) {
-        var hit = 1;
-        var ki = 0;
-        while (ki < seplen) {
-            if (load8(sd + si + ki) != load8(sepd + ki)) { hit = 0; ki = seplen; }
-            else { ki = ki + 1; }
+    # Each separator found by _mem_find, left to right, never overlapping (6.7.21).
+    while (start + seplen <= slen) {
+        si = _mem_find(sd + start, slen - start, sepd, seplen);
+        if (si < 0) { break; }
+        if (_str_split_push_a(a, parts, sd + start, si) != 0) {
+            return _str_split_drop_a(a, parts);
         }
-        if (hit == 1) {
-            var part = str_new_a(a, sd + start, si - start);
-            if (part == 0) { return 0; }
-            if (vec_push_a(a, parts, part) != 0) { return 0; }
-            start = si + seplen;
-            si = start;
-        } else {
-            si = si + 1;
-        }
+        start = start + si + seplen;
     }
     # Tail from `start` to end of input.
-    var tail = str_new_a(a, sd + start, slen - start);
-    if (tail == 0) { return 0; }
-    if (vec_push_a(a, parts, tail) != 0) { return 0; }
+    if (_str_split_push_a(a, parts, sd + start, slen - start) != 0) {
+        return _str_split_drop_a(a, parts);
+    }
     return parts;
+}
+
+# Push the part {data, len}, its header through `a`, onto `parts`: 0, or -1 with nothing kept when
+# the header or the push is refused. CHANGELOG [6.7.21]
+fn _str_split_push_a(a, parts, data, len): i64 {
+    var part = str_new_a(a, data, len);
+    if (part == 0) { return 0 - 1; }
+    if (vec_push_a(a, parts, part) != 0) { free_via(a, part); return 0 - 1; }
+    return 0;
+}
+
+# A split refused midway gives every part it made and then its vec back to `a`: 0, str_split_a's
+# answer. The parts' text is the input's, so only their headers are freed. CHANGELOG [6.7.21]
+fn _str_split_drop_a(a, parts): i64 {
+    var n = vec_len(parts);
+    var data = load64(parts);
+    var i = 0;
+    while (i < n) {
+        free_via(a, load64(data + i * 8));
+        i = i + 1;
+    }
+    vec_free_a(a, parts);
+    return 0;
 }
 
 # Split Str by byte OR Str separator (runtime dispatch via
@@ -556,51 +622,117 @@ fn str_split(s: Str, sep): i64 {
     return str_split_a(default_alloc(), s, sep);
 }
 
-# String builder — direct buffer approach (no per-segment heap allocation)
-# Layout: { buf: ptr, len: i64, cap: i64 } = 24 bytes
-# Starts with 64-byte inline buffer, grows via alloc if needed.
+# String builder — direct buffer approach (no per-segment heap allocation).
+# Layout, one 96-byte block: { buf@0, len@8, cap@16, inline[64]@24, owner@88 }. `buf` starts as
+# the 64-byte inline buffer at sb + 24 and moves to a block of its own at the first grow; `owner`
+# is the Allocator that buffer came from (the builder's own at first). buf / len / cap / inline
+# keep the offsets bayan and pramana read.
+#
+# GROWTH (6.7.21's a3): a builder grows through the Allocator it was made with — the `_a`
+# appenders through the `a` they pass (which then becomes the owner), the plain ones through the
+# recorded owner — and gives back the buffer it outgrows: on the bump heap through realloc_via
+# (the heap's top block grows where it stands), through any other Allocator alloc_via + copy +
+# free_via(owner, old). The inline buffer is never freed. It used to drop every outgrown buffer
+# (1 MB of putc + build took 3.10x its result; a freeing Allocator never got one back), and the
+# plain appenders grew through default_alloc() whatever made the builder. So never free a
+# builder's old buffer yourself after a grow, and never keep a pointer into it across one.
+# CHANGELOG [6.7.21]
 
-# v5.8.43 — Allocator-as-first-arg variant of str_builder_new.
-# Allocates the 24-byte header + 64-byte inline buffer (88 bytes
-# total) via `a`. Returns 0 on OOM. Subsequent grows must use the
-# `_a` add variants to keep the same allocator threaded through.
+# v5.8.43 — Allocator-as-first-arg variant of str_builder_new. One 96-byte block through `a`: the
+# header, the 64-byte inline buffer and `a` recorded as the owner (88 bytes and no owner until
+# 6.7.21). Returns 0 on OOM. Every later grow draws from `a`, whichever appender makes it, unless
+# an `_a` appender passes another Allocator.
 fn str_builder_new_a(a): i64 {
-    var sb = alloc_via(a, 24 + 64);
+    var sb = alloc_via(a, 96);
     if (sb == 0) { return 0; }
     store64(sb, sb + 24);
     store64(sb + 8, 0);
     store64(sb + 16, 64);
+    store64(sb + 88, a);
     return sb;
 }
 
-# Construct a new string builder (24-byte header + 64-byte inline
-# buffer = 88 bytes total). v5.8.43 wrapper — delegates to
-# str_builder_new_a with default_alloc().
+# Construct a new string builder (the 96-byte block: header, 64-byte inline buffer, owner) on the
+# default allocator. v5.8.43 wrapper — delegates to str_builder_new_a with default_alloc().
 fn str_builder_new(): i64 {
     return str_builder_new_a(default_alloc());
 }
 
-# v5.8.43 — Allocator-as-first-arg internal grow. Returns 0 on
-# success, -1 on grow OOM.
+# v5.8.43 — Allocator-as-first-arg internal grow: room for n more bytes, through `a`. Returns 0, or
+# -1 with the builder unchanged when `a` refuses the buffer, or when no buffer can hold n more (a
+# negative n, or len + n past the i64 range: it wrapped negative and answered 0, room it never
+# made — a reservation of 2^63 - 8 bytes "succeeded"). The outgrown buffer goes back to its owner
+# and `a` becomes the owner (GROWTH above); a caller never frees the old buffer itself (bayan
+# 1.11.4 did, which is a double free once the grow frees it). CHANGELOG [6.7.21]
 fn _sb_grow_a(a, sb, n): i64 {
     var len = load64(sb + 8);
     var cap = load64(sb + 16);
+    if (n < 0) { return 0 - 1; }
+    if (n > 0x7FFFFFFFFFFFFFBF - len) { return 0 - 1; }
     if (len + n <= cap) { return 0; }
     var new_cap = cap * 2;
     if (new_cap < len + n) { new_cap = len + n + 64; }
-    var new_buf = alloc_via(a, new_cap);
-    if (new_buf == 0) { return 0 - 1; }
-    memcpy(new_buf, load64(sb), len);
-    store64(sb, new_buf);
+    var old = load64(sb);
+    var nb = 0;
+    if (_sb_grows_in_place(a, sb, old) == 1) {
+        nb = realloc_via(a, old, cap, new_cap);
+        if (nb == 0) { return 0 - 1; }
+    } else {
+        nb = alloc_via(a, new_cap);
+        if (nb == 0) { return 0 - 1; }
+        if (nb != old) { _sb_move_out(sb, old, nb, len); }
+    }
+    store64(sb, nb);
     store64(sb + 16, new_cap);
+    store64(sb + 88, a);
     return 0;
 }
 
-# Ensure builder has room for n more bytes. Returns 0 on success or -1 on grow
-# OOM. CYRIUS-2026-0004 (v6.1.38): previously dropped `_sb_grow_a`'s rc and returned 0, so
-# the back-compat builders below wrote past the un-grown buffer on OOM.
+# 1 when the builder's buffer `old` grows through realloc_via: a buffer of its own on the bump heap
+# (its owner's realloc is _bump_realloc) grown through the bump heap again — the heap's top block
+# grows where it stands, any other block is copied and left to the heap as every bump block is.
+# The inline buffer, and every other pair of Allocators, take alloc + copy + free (_sb_move_out):
+# a realloc may be a stub that refuses, and poison_allocator()'s never quarantines the old block.
+fn _sb_grows_in_place(a, sb, old): i64 {
+    if (old == sb + 24) { return 0; }
+    if (load64(a + 8) != &_bump_realloc) { return 0; }
+    var owner = load64(sb + 88);
+    if (owner == 0) { return 0; }
+    if (load64(owner + 8) != &_bump_realloc) { return 0; }
+    return 1;
+}
+
+# Copy the builder's `len` bytes from `old` to `nb` and give `old` back to its owner: never the
+# inline buffer (part of the builder's own block), and nothing when no owner is recorded.
+fn _sb_move_out(sb, old, nb, len): i64 {
+    memcpy(nb, old, len);
+    if (old == sb + 24) { return 0; }
+    var owner = load64(sb + 88);
+    if (owner != 0) { free_via(owner, old); }
+    return 0;
+}
+
+# The Allocator a plain appender grows the builder through: the recorded owner, or default_alloc()
+# for a builder that records none (a zeroed block laid out by hand). CHANGELOG [6.7.21]
+fn _sb_owner(sb): i64 {
+    var a = load64(sb + 88);
+    if (a == 0) { return default_alloc(); }
+    return a;
+}
+
+# Ensure builder has room for n more bytes, through its recorded Allocator (6.7.21's a3; it grew
+# through default_alloc() whatever made the builder). Returns 0 on success or -1 on grow OOM.
+# CYRIUS-2026-0004 (v6.1.38): previously dropped `_sb_grow_a`'s rc and returned 0, so the
+# back-compat builders below wrote past the un-grown buffer on OOM.
 fn _sb_grow(sb, n): i64 {
-    return _sb_grow_a(default_alloc(), sb, n);
+    return _sb_grow_a(_sb_owner(sb), sb, n);
+}
+
+# The end of a plain appender whose grow was refused (it has no error return; CYRIUS-2026-0004): the
+# message, then exit 1. CHANGELOG [6.7.21]
+fn _sb_alloc_failed(): i64 {
+    syscall(1, 2, "str_builder: alloc failed\n", 26);
+    return _sb_die();
 }
 
 # CYRIUS-2026-0004 (v6.1.38): abort on a string-builder grow OOM, mirroring _vec_die — the
@@ -667,10 +799,19 @@ fn str_builder_add_cstr(sb, cstr): i64 {
 # stash a one-byte cstring. Required by agnosys 1.1.12 verbatim
 # repro (the original filing's spec uses this shape).
 fn str_builder_putc(sb, ch): i64 {
-    if (_sb_grow(sb, 1) != 0) { syscall(1, 2, "str_builder: alloc failed\n", 26); _sb_die(); }
-    var buf = load64(sb);
+    if (str_builder_putc_a(_sb_owner(sb), sb, ch) != 0) { _sb_alloc_failed(); }
+    return 0;
+}
+
+# 6.7.21 — str_builder_putc through `a`: the byte `ch & 0xFF` appended, 0; or -1 with the builder
+# unchanged when the grow is refused (the plain form ends the process there; a printer written on
+# putc had no way to report it).
+fn str_builder_putc_a(a, sb, ch): i64 {
     var len = load64(sb + 8);
-    store8(buf + len, ch & 0xFF);
+    if (len >= load64(sb + 16)) {
+        if (_sb_grow_a(a, sb, 1) != 0) { return 0 - 1; }
+    }
+    store8(load64(sb) + len, ch & 0xFF);
     store64(sb + 8, len + 1);
     return 0;
 }
@@ -699,19 +840,29 @@ fn str_builder_add_int(sb, n): i64 {
     return 0;
 }
 
+# The Str header over `buf`, a block `a` has just given a two-block constructor: the Str, or 0 with
+# `buf` given back to `a` when the header is refused — the caller gets no pointer to free it by.
+# CHANGELOG [6.7.21]
+fn _str_own_a(a, buf, len): Str {
+    var s = str_new_a(a, buf, len);
+    if (s == 0) { free_via(a, buf); }
+    return s;
+}
+
 # v5.8.43 — Allocator-as-first-arg variant of str_builder_build.
 # Allocates the permanent output buffer (`total + 1` bytes,
 # null-terminated) AND the 16-byte Str header via `a`. Returns
-# 0 on OOM.
+# 0 on OOM (a refused header gives the output buffer back). An empty
+# builder's too: its data was the literal "", which `a` never gave
+# and a caller's free corrupted. CHANGELOG [6.7.22]
 fn str_builder_build_a(a, sb): Str {
     var buf = load64(sb);
     var total = load64(sb + 8);
-    if (total == 0) { return str_from_a(a, ""); }
     var out = alloc_via(a, total + 1);
     if (out == 0) { return 0; }
     memcpy(out, buf, total);
     store8(out + total, 0);
-    return str_new_a(a, out, total);
+    return _str_own_a(a, out, total);
 }
 
 # Build final Str from the builder's buffer. v5.8.43 wrapper.
@@ -719,31 +870,64 @@ fn str_builder_build(sb): Str {
     return str_builder_build_a(default_alloc(), sb);
 }
 
-# Join a vec of Str with separator
+# Join a vec of Str with separator: a fresh Str (NUL-terminated), or 0 when an allocation is
+# refused. The result is sized first and written once — its bytes + NUL and its header, nothing
+# else (6.7.21: it went through a builder, keeping 4.2x its result, and a refused builder faulted
+# in the first append — issues/archived/2026-11-07-derive-serialize-reader-memsets-a-refused-allocation.md).
+# An empty vec, or parts and separator that are all empty, give "". CHANGELOG [6.7.21]
 fn str_join(parts, sep: Str): Str {
     var plen = vec_len(parts);
     if (plen == 0) { return str_from(""); }
-    var sb = str_builder_new();
+    var slen = str_len(sep);
+    var total = slen * (plen - 1);
     var ji = 0;
     while (ji < plen) {
-        if (ji > 0) { str_builder_add(sb, sep); }
-        str_builder_add(sb, vec_get(parts, ji));
+        total = total + str_len(vec_get(parts, ji));
         ji = ji + 1;
     }
-    return str_builder_build(sb);
+    if (total == 0) { return str_from(""); }
+    var a = default_alloc();
+    var out = alloc_via(a, total + 1);
+    if (out == 0) { return 0; }
+    var o = 0;
+    ji = 0;
+    while (ji < plen) {
+        if (ji > 0) {
+            memcpy(out + o, str_data(sep), slen);
+            o = o + slen;
+        }
+        var p = vec_get(parts, ji);
+        memcpy(out + o, str_data(p), str_len(p));
+        o = o + str_len(p);
+        ji = ji + 1;
+    }
+    store8(out + total, 0);
+    return _str_own_a(a, out, total);
 }
 
 # ================================================================
 # Extended functions (added for yukti v1.1.0 stdlib inclusion)
 # ================================================================
 
-# Create Str from raw buffer (copies data, adds null terminator)
+# Create Str from raw buffer (copies data, adds null terminator). `#derive(Serialize)` decodes a `Str` field
+# holding a JSON number, `true` / `false`, an object or an array through it: the value's text. CHANGELOG [6.7.19]
 fn str_from_buf(ptr, len): Str {
     var buf = alloc(len + 1);
     if (buf == 0) { return 0; }
     memcpy(buf, ptr, len);
     store8(buf + len, 0);
     return str_new(buf, len);
+}
+
+# str_from_buf's C-string twin: a FRESH NUL-terminated copy of the `len` bytes at `ptr` (`alloc`'d), 0 when
+# the allocation is refused. `#derive(Serialize)` decodes a `: cstring` field holding a JSON number, `true` /
+# `false`, an object or an array through it: the value's text, as written. CHANGELOG [6.7.19]
+fn str_cstr_from_buf(ptr, len): i64 {
+    var buf = alloc(len + 1);
+    if (buf == 0) { return 0; }
+    memcpy(buf, ptr, len);
+    store8(buf + len, 0);
+    return buf;
 }
 
 # Compare Str to C string
@@ -772,15 +956,20 @@ fn str_substr(s: Str, start, end): Str {
     return str_new(str_data(s) + start, end - start);
 }
 
-# Find last occurrence of C string needle in Str
+# Find last occurrence of C string needle in Str (an empty needle: the Str's length). Each position's
+# first byte is tested before memeq runs on the rest (6.7.21: memeq ran at every position).
 fn str_last_index_of(s, needle_cstr): i64 {
     var slen = str_len(s);
     var nlen = strlen(needle_cstr);
     if (nlen > slen) { return 0 - 1; }
-    var sd = str_data(s);
     var i = slen - nlen;
+    if (nlen == 0) { return i; }
+    var sd = str_data(s);
+    var c = load8(needle_cstr);
     while (i >= 0) {
-        if (memeq(sd + i, needle_cstr, nlen) == 1) { return i; }
+        if (load8(sd + i) == c) {
+            if (memeq(sd + i + 1, needle_cstr + 1, nlen - 1) == 1) { return i; }
+        }
         i = i - 1;
     }
     return 0 - 1;
@@ -793,40 +982,25 @@ fn str_builder_add_str(sb, s): i64 {
 
 # str_builder_add_byte — append a single byte
 fn str_builder_add_byte(sb, byte): i64 {
-    if (_sb_grow(sb, 1) != 0) { syscall(1, 2, "str_builder: alloc failed\n", 26); _sb_die(); }
-    var buf = load64(sb);
-    var len = load64(sb + 8);
-    store8(buf + len, byte);
-    store64(sb + 8, len + 1);
+    if (str_builder_add_byte_a(_sb_owner(sb), sb, byte) != 0) { _sb_alloc_failed(); }
     return 0;
 }
 
-# str_contains_cstr — check if Str contains a C string needle
+# 6.7.21 — str_builder_add_byte through `a`: the low byte of `byte` appended, 0; or -1 with the
+# builder unchanged when the grow is refused (the plain form ends the process there).
+fn str_builder_add_byte_a(a, sb, byte): i64 {
+    return str_builder_putc_a(a, sb, byte);
+}
+
+# str_contains_cstr — check if Str contains a C string needle (_mem_find, CHANGELOG [6.7.21])
 fn str_contains_cstr(s, needle_cstr): i64 {
-    var slen = str_len(s);
-    var nlen = strlen(needle_cstr);
-    if (nlen > slen) { return 0; }
-    var sd = str_data(s);
-    var ci = 0;
-    while (ci <= slen - nlen) {
-        if (memeq(sd + ci, needle_cstr, nlen) == 1) { return 1; }
-        ci = ci + 1;
-    }
-    return 0;
+    if (_mem_find(str_data(s), str_len(s), needle_cstr, strlen(needle_cstr)) < 0) { return 0; }
+    return 1;
 }
 
-# str_index_of_cstr — find first occurrence of C string in Str
+# str_index_of_cstr — find first occurrence of C string in Str (_mem_find, CHANGELOG [6.7.21])
 fn str_index_of_cstr(s, needle_cstr): i64 {
-    var slen = str_len(s);
-    var nlen = strlen(needle_cstr);
-    if (nlen > slen) { return 0 - 1; }
-    var sd = str_data(s);
-    var fi = 0;
-    while (fi <= slen - nlen) {
-        if (memeq(sd + fi, needle_cstr, nlen) == 1) { return fi; }
-        fi = fi + 1;
-    }
-    return 0 - 1;
+    return _mem_find(str_data(s), str_len(s), needle_cstr, strlen(needle_cstr));
 }
 
 # str_split_cstr — split Str by C string separator (single char)

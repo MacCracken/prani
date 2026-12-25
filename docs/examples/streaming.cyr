@@ -253,32 +253,21 @@ fn main() {
     say("  heap retained after the drain   "); fmt_int(used_after); line(" bytes");
     say("  retained by the drain           "); fmt_int(used_after - used_before);
     say(" bytes over "); fmt_int(fills); line(" fills");
-    # Where those bytes come from, measured rather than asserted: one svara glottal
-    # source, built the way prani builds one for each block it renders.
-    var g_before = alloc_used();
-    var gsrc = svara_glottal_new(f64_from(400), pr_to64(EX_SR));   # svara is f64 in both formats
-    var glottal = alloc_used() - g_before;
-    if (svara_is_err(gsrc) == 1) {
-        line("svara_glottal_new failed -- cannot attribute the drain's bytes");
-        return 1;
-    }
-    say("  one svara_glottal_new           "); fmt_int(glottal); line(" bytes");
-    var fill_ok = 1;
+    var retained_max = 0;
     var fi = 0;
     while (fi < fills) {
         var fb = vec_get(fill_bytes, fi);
-        if (fb != 0 && fb != glottal) { fill_ok = 0; }
+        if (fb > retained_max) { retained_max = fb; }
         fi = fi + 1;
     }
-    expect_eq(fill_ok, 1, "every fill retained 0 B or exactly one svara glottal source");
+    expect_eq(retained_max, 0, "no fill retained a byte, the first one included");
     line("  The loop body above allocates NOTHING: the buffer was allocated once,");
-    line("  before the loop, and stream_new built the tract and sized the stream's");
-    line("  block. prani renders in its own 20 ms blocks (882 samples here), and a");
-    line("  512-sample fill renders one block or none, so each fill retained either");
-    line("  0 B or the one glottal source svara builds per block. prani's own share");
-    line("  is 0 B. svara's share is retained too, so size the arena for the whole");
-    line("  session: streaming lowers latency, it does not make synthesis");
-    line("  allocation-free.");
+    line("  before the loop, and stream_new built the tract, its glottal source and");
+    line("  the stream's block. prani renders in its own 20 ms blocks (882 samples");
+    line("  here), so a 512-sample fill renders one block or none, and since 2.4.0 a");
+    line("  block restarts the tract's one glottal source where svara used to build");
+    line("  a new one (560 bytes each, retained). A session's memory is what");
+    line("  stream_new takes, however long it plays.");
     nl();
 
     # CONTROL, so the rule is demonstrated rather than asserted: the identical
@@ -433,4 +422,4 @@ fn main() {
 }
 
 var r = main();
-syscall(60, r);
+syscall(SYS_EXIT, r);

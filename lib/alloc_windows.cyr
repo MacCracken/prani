@@ -11,16 +11,35 @@
 # ship a Windows-shaped allocator with the same public surface
 # (alloc_init / alloc / alloc_reset / ALLOC_MAX).
 #
-# DESIGN: one big reservation at alloc_init (16 MB default),
-# bump inside it. Matches lib/alloc.cyr's existing "no individual
-# free" contract — programs that outgrow 16 MB should use
-# `lib/freelist.cyr` or spawn a fresh arena. The reservation
-# size can be tuned per program via environment (future work;
-# not wired yet).
+# DESIGN: one reservation at alloc_init (16 MB default), bumped first, then CHUNKS past it. A
+# request is served from the reservation while it fits; one that does not goes to the current
+# spill chunk, and one that does not fit that either maps a fresh chunk of the larger of a grain
+# (16 MB) and the request: a grain chunk becomes the current spill chunk (the bump pointer moves
+# into it), a request larger than a grain keeps a mapping of its own. alloc_used() is the running
+# total over all of them, and alloc_reset() rewinds the reservation and drops the spill chunks (a
+# later spill maps a fresh, zeroed one) — lib/alloc.cyr's Linux chunking. No individual free.
+#
+# ⛔ Until 6.7.21 nothing past the reservation was a chunk: each request that did not fit took its
+# OWN VirtualAlloc and the bump pointer never moved, so once 16 MB was used EVERY alloc() — 24
+# bytes too — cost a 64 KB region and a committed page (1,000,000 x alloc(24) spanned ~19.7 GB of
+# address space) and alloc_used() froze at 16,777,216. CHANGELOG [6.7.21]
+#
+# The reservation stays the FIRST region every request is tried in, and `_heap_base` /
+# `_heap_ptr` / `_heap_end` keep naming it: lib/sankoch.cyr's arena guard reads them as the one
+# region alloc_reset() rewinds, with whatever does not fit it "never recycled" — the argument its
+# stranded-canary test rests on.
 
-var _heap_base = 0;
-var _heap_ptr = 0;
-var _heap_end = 0;
+# The allocation-scope state this alloc() tests (alloc_push; CHANGELOG [6.7.19]). lib/alloc.cyr
+# has already included it, so here it is a no-op unless this file is read on its own.
+include "lib/alloc_scope.cyr"
+
+var _heap_base = 0;          # the reservation: the first chunk, the one alloc_reset() rewinds
+var _heap_ptr = 0;           # its bump pointer
+var _heap_end = 0;           # its end
+var _heap_spill_base = 0;    # the current spill chunk past the reservation (0: none since init / reset)
+var _heap_spill_ptr = 0;     # its bump pointer
+var _heap_spill_end = 0;     # its end
+var _heap_used = 0;          # bytes handed out since init / reset, every chunk counted (alloc_used())
 
 # Windows heap reservation size. 16 MB — matches the historical
 # Linux heap ceiling most cyrius-compiled programs use. Grow
@@ -28,6 +47,15 @@ var _heap_end = 0;
 # issue; don't silently bump (bigger initial commit = slower
 # startup + more RSS).
 var _WIN_HEAP_SIZE = 0x1000000;
+
+# A spill chunk's size, the grain. EMMAP_PE commits it whole, as it does the reservation (the RAM
+# is demand-zero). CHANGELOG [6.7.21]
+var _WIN_HEAP_GRAIN = 0x1000000;
+
+# ⚠ Each public fn here declares `: i64`, as its lib/alloc.cyr twin does. Until 6.7.19 none did, and
+# an untyped result is not i64-typed, so `println(alloc_used() - before)` dispatched to
+# println(cstring) instead of println_int and read the count as an address: a crash here and a
+# number on Linux. CHANGELOG [6.7.19]
 
 # Initialize the heap via mmap (syscall 9), which the PE backend
 # routes to VirtualAlloc(NULL, size, MEM_COMMIT|MEM_RESERVE,
@@ -42,10 +70,10 @@ var _WIN_HEAP_SIZE = 0x1000000;
 # single byte of source — which is why no program ever compiled on
 # Windows. It shipped since v5.5.0 because CI only ran EMITTED programs,
 # never compiled one THROUGH cycc on real Windows. mmap is rerouted and
-# works on both hosts (Linux: real mmap; Windows: VirtualAlloc). No grow
-# on Windows: `alloc()` returns 0 on overflow rather than corrupting.
+# works on both hosts (Linux: real mmap; Windows: VirtualAlloc). The heap
+# grows past this reservation in spill chunks (alloc(), below).
 # See CHANGELOG [6.0.39].
-fn alloc_init() {
+fn alloc_init(): i64 {
     # Idempotent (v6.1.23): re-call is a no-op once the heap is up — pre-fix every
     # recall VirtualAlloc'd a fresh 16 MB reservation, abandoning the live one.
     # Free via alloc_reset(). See issue 2026-06-09-chunked-alloc-init-not-idempotent.
@@ -68,100 +96,150 @@ fn alloc_init() {
     return base;
 }
 
-# Maximum single allocation (256 MB — same as Linux peer, will
-# fail at runtime if >16 MB is requested from a single allocation
-# since the reservation is 16 MB).
+# Maximum single allocation, as on the Linux peer. A request that does not fit the reservation
+# is served past it (alloc(), below), so it is bounded by what VirtualAlloc grants.
 var ALLOC_MAX = 0x80000000;   # 2 GiB (v6.4.51: was 256 MiB; output_buf now allocs 1 GiB off-heap)
 
-# Allocate size bytes, 8-byte aligned. Returns 0 on overflow /
-# out-of-region.
-fn alloc(size) {
+# Serve `size` bytes (8-aligned) past the reservation: from the current spill chunk when it has
+# room, else from a fresh mapping of the larger of a grain and the request. A grain chunk becomes
+# the current spill chunk (the bump pointer moves into it); a request larger than a grain keeps a
+# mapping of its own, and the current chunk stays. The same reroute the reservation uses:
+# syscall(9, 0, n, RW=3, PRIV|ANON=0x22, -1, 0) -> EMMAP_PE -> VirtualAlloc(NULL, n,
+# MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE), which commits eagerly (no MEM_RESERVE-only variant in
+# the backend), so a 1 GiB request charges 1 GiB against the commit limit up front (RAM still
+# demand-zero). Returns the block, or 0 when VirtualAlloc refuses (alloc()'s overflow contract).
+# Under alloc()'s lock. (6.4.52's issue 2026-07-11-macos-windows-large-single-allocation-path.md
+# made the large request its own mapping; CHANGELOG [6.7.21] made the small one a chunk's.)
+fn _win_spill(size): i64 {
+    var p = _heap_spill_ptr;
+    if (p != 0) {
+        if (p + size <= _heap_spill_end) {
+            _heap_spill_ptr = p + size;
+            return p;
+        }
+    }
+    if (size > _WIN_HEAP_GRAIN) {
+        var big = syscall(9, 0, size, 3, 0x22, 0 - 1, 0);
+        if (big <= 0) { return 0; }
+        return big;
+    }
+    var base = syscall(9, 0, _WIN_HEAP_GRAIN, 3, 0x22, 0 - 1, 0);
+    if (base <= 0) { return 0; }
+    _heap_spill_base = base;
+    _heap_spill_ptr = base + size;
+    _heap_spill_end = base + _WIN_HEAP_GRAIN;
+    return base;
+}
+
+# Allocate size bytes, 8-byte aligned: from the reservation while the request fits it, else past it
+# (_win_spill). Returns 0 for a refused request or a refused mapping.
+fn alloc(size): i64 {
     # Pure validation OUTSIDE the v6.0.64 alloc lock (no shared state).
     if (size <= 0) { return 0; }
     if (size > ALLOC_MAX) { return 0; }
+    if (_alloc_scope != 0) {       # an open scope takes it (alloc_push; CHANGELOG [6.7.19])
+        if (_threads_active == 0) { return _alloc_scoped(size); }
+    }
     #ifdef CYRIUS_POISON
     var pz_req = size;       # 6.6.18: redzone room, after the checks on the REQUEST
     size = size + _POISON_HDR + _POISON_RZ + _POISON_RZ;
     #endif
     size = (size + 7) & (0 - 8);
-    # --- critical section (shared bump pointer) ---
+    # --- critical section (the bump pointers and the chunk switch) ---
     _alloc_lock_acquire();
     # v5.8.37 — lazy-init the heap if alloc_init() was never called
     # (now race-safe). See lib/alloc.cyr header for the migration note.
     if (_heap_base == 0) { alloc_init(); }
-    #ifdef CYRIUS_POISON
-    # 6.6.18 review: the reserve-fit decision alloc_used() reports must be the NON-poison one.
-    # The redzones fill the reserve sooner, so a request that fits without poison can take the
-    # `big` path here; the shadow counter advances by the rounded request exactly when the
-    # non-poison request would have fit the reserve, whichever path the poisoned block takes.
-    var pz_cnt = _poison_shadow_take(pz_req, _heap_end - _heap_base);
-    #endif
     var ptr = _heap_ptr;
-    var new_ptr = ptr + size;
-    # Overflow check: wrapped pointer = arithmetic overflow.
-    if (new_ptr < ptr) { _alloc_lock_release(); return 0; }
-    # v6.4.52 — large-object path. A request that won't fit the fixed
-    # _WIN_HEAP_SIZE bump reservation gets its OWN dedicated VirtualAlloc,
-    # returned directly (bump pointer untouched). Same reroute the reservation
-    # uses: syscall(9, 0, size, RW=3, PRIV|ANON=0x22, -1, 0) -> EMMAP_PE ->
-    # VirtualAlloc(NULL, size, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE). NOTE:
-    # EMMAP_PE always eager-commits (no MEM_RESERVE-only variant in the backend),
-    # so a 1 GiB request charges 1 GiB against the commit limit up front (RAM
-    # still lazy/demand-zero); this succeeds on a normal dev box (cass's own
-    # ~116 MiB heap commits up front every release) — a MEM_RESERVE-only path
-    # would need a codegen change (future). VirtualAlloc returns 0 on failure,
-    # which is exactly alloc()'s overflow contract. No individual free (same as
-    # the bump region; reclaimed at process exit). Mirrors lib/alloc.cyr's
-    # fresh-chunk-per-large-request. See issue
-    # 2026-07-11-macos-windows-large-single-allocation-path.md.
-    if (new_ptr > _heap_end) {
-        var big = syscall(9, 0, size, 3, 0x22, 0 - 1, 0);
-        #ifdef CYRIUS_POISON
-        if (big <= 0) { _poison_shadow_undo(pz_req, pz_cnt); }
-        #endif
-        _alloc_lock_release();
-        if (big <= 0) { return 0; }
-        #ifdef CYRIUS_POISON
-        return _poison_arm_alloc(big, pz_req, pz_cnt);
-        #endif
-        return big;
+    if (ptr + size <= _heap_end) {
+        _heap_ptr = ptr + size;
+    } else {
+        ptr = _win_spill(size);
+        if (ptr == 0) { _alloc_lock_release(); return 0; }
     }
-    _heap_ptr = new_ptr;
+    _heap_used = _heap_used + size;
+    #ifdef CYRIUS_POISON
+    # alloc_used() counts the REQUEST in every chunk, as on Linux, so it is the non-poison number
+    # whichever region the redzoned block landed in. CHANGELOG [6.7.21]
+    _heap_used = _heap_used - size + ((pz_req + 7) & (0 - 8));
+    #endif
     _alloc_lock_release();
     #ifdef CYRIUS_POISON
-    return _poison_arm_alloc(ptr, pz_req, pz_cnt);   # armed + published outside the lock
+    return _poison_arm_alloc(ptr, pz_req, 1);   # armed + published outside the lock
     #endif
     return ptr;
+}
+
+# Which bump region [blk, blk + n) is the top block of: 1 the reservation, 2 the current spill
+# chunk, 0 neither (a block below a top, a mapping of its own, memory the heap never issued).
+# Under alloc()'s lock. CHANGELOG [6.7.21]
+fn _alloc_top_region(blk, n): i64 {
+    if (_heap_base == 0) { return 0; }
+    if (blk >= _heap_base) {
+        if (blk + n == _heap_ptr) { return 1; }
+    }
+    if (_heap_spill_base != 0) {
+        if (blk >= _heap_spill_base) {
+            if (blk + n == _heap_spill_ptr) { return 2; }
+        }
+    }
+    return 0;
+}
+
+# Grow the heap block [blk, blk + o8) to n8 bytes where it stands: 1 when it is the TOP block of
+# the reservation or of the current spill chunk and that region has room, 0 when nothing changed
+# (a request larger than a grain has its own mapping and is never a top). The bytes it gains were
+# never issued since the region was committed or alloc_reset scrubbed it, so they read zero.
+# alloc_used() counts the growth; under CYRIUS_POISON `blk` is an armed block and n8 - o8 is its
+# rounded request's growth, as on Linux. _bump_realloc's in-place path (CHANGELOG [6.7.19]).
+fn _alloc_top_resize(blk, o8, n8): i64 {
+    _alloc_lock_acquire();
+    var r = _alloc_top_region(blk, o8);
+    var ok = 0;
+    if (r == 1) {
+        if (blk + n8 <= _heap_end) { _heap_ptr = blk + n8; ok = 1; }
+    }
+    if (r == 2) {
+        if (blk + n8 <= _heap_spill_end) { _heap_spill_ptr = blk + n8; ok = 1; }
+    }
+    if (ok == 1) { _heap_used = _heap_used + n8 - o8; }
+    _alloc_lock_release();
+    return ok;
 }
 
 # Reset the bump pointer back to base. All previously-allocated
 # memory is invalidated (same contract as Linux peer). Locked so a
 # concurrent alloc() can't observe a half-updated bump pointer.
-fn alloc_reset() {
+fn alloc_reset(): i64 {
     #ifdef CYRIUS_POISON
     poison_forget_all();     # 6.6.18: every listed block dies here, and its address is re-issued
     #endif
     _alloc_lock_acquire();
     # Scrub the reclaimed span before rewinding so a later alloc() can't read
     # the prior occupant's bytes (memory-reuse info-leak, CVE-2026-34988 class;
-    # v6.4.1). One fixed VirtualAlloc reservation here, so [_heap_base,
-    # _heap_ptr) is the exact written extent. _alloc_zero is the un-gated helper
-    # in lib/alloc.cyr.
+    # v6.4.1). The reservation is the one region this re-issues, and
+    # [_heap_base, _heap_ptr) is its exact written extent. The spill chunks are
+    # dropped, never recycled: a later spill maps a fresh, zeroed one (as Linux
+    # drops its later chunks). _alloc_zero is the un-gated helper in lib/alloc.cyr.
     var span = _heap_ptr - _heap_base;
     if (span > 0) { _alloc_zero(_heap_base, span); }
     _heap_ptr = _heap_base;
+    _heap_spill_base = 0;
+    _heap_spill_ptr = 0;
+    _heap_spill_end = 0;
+    _heap_used = 0;
+    _arena_spare_drop();     # lib/alloc.cyr: the spare chunks sit in what this re-issues
     #ifdef CYRIUS_POISON
-    _poison_shadow = 0;
     _poison_hidden = 0;
     #endif
     _alloc_lock_release();
     return 0;
 }
 
-# Bytes used from the heap.
-fn alloc_used() {
+# Bytes handed out since init / reset, in every chunk (6.7.21: it stopped at the reservation).
+fn alloc_used(): i64 {
     #ifdef CYRIUS_POISON
-    return _poison_shadow - _poison_hidden;
+    return _heap_used - _poison_hidden;     # 6.6.18: arena blocks are not global heap use
     #endif
-    return _heap_ptr - _heap_base;
+    return _heap_used;
 }

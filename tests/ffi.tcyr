@@ -41,25 +41,16 @@ include "lib/naad.cyr"
 include "lib/svara.cyr"
 include "src/real.cyr"
 include "src/error.cyr"
-include "src/f64/error.cyr"
 include "src/logging.cyr"
 include "src/rng.cyr"
-include "src/f64/rng.cyr"
 include "src/dsp.cyr"
-include "src/f64/dsp.cyr"
 include "src/vocalization.cyr"
 include "src/sequence.cyr"
-include "src/f64/sequence.cyr"
 include "src/species.cyr"
-include "src/f64/species.cyr"
 include "src/bridge.cyr"
-include "src/f64/bridge.cyr"
 include "src/tract.cyr"
-include "src/f64/tract.cyr"
 include "src/voice.cyr"
-include "src/f64/voice.cyr"
 include "src/stream.cyr"
-include "src/f64/stream.cyr"
 include "src/ffi.cyr"
 include "tests/realt.cyr"
 
@@ -353,4 +344,4 @@ assert_eq(prani_ffi_stream_last_error(fle_st), PRANI_ERR_SYNTHESIS_FAILED, "and 
 assert_eq(prani_ffi_stream_last_error(0), PRANI_ERR_INVALID_VOCALIZATION, "a null handle is answered, not read");
 
 var rc = assert_summary();
-syscall(60, rc);
+syscall(SYS_EXIT, rc);

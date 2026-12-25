@@ -1,12 +1,15 @@
 # args.cyr — command-line argument access
 # Usage: include "lib/args.cyr"
-# Must call args_init() as the FIRST thing in your program.
+# Call args_init() before argc() / argv() (Linux and Windows copy the arguments there; macOS,
+# agnos and cx answer 0 and read nothing).
 #
-# On Linux x86_64 at entry:
-#   [rsp]    = argc
-#   [rsp+8]  = argv[0] (program name pointer)
-#   [rsp+16] = argv[1] (first arg pointer)
-#   ...
+# On Linux (x86_64 and aarch64) at entry the kernel's initial stack holds:
+#   [sp]     = argc
+#   [sp+8]   = argv[0] (program name pointer)
+#   [sp+16]  = argv[1] (first arg pointer)
+#   ...      then a NULL, envp[], a NULL
+# and the landing stores that sp into `_args_sp0` (lib/syscalls_linux_common.cyr) before any
+# initializer runs, so args_init reads the arguments from there: no /proc, no fd. CHANGELOG [6.7.21]
 #
 # macOS arm64: Mach-O entry prologue stashes argc/argv in x28 before
 # enum/gvar inits clobber x0/x1; args_macos.cyr reads from there
@@ -106,12 +109,44 @@ include "lib/string.cyr"
 include "lib/args_agnos.cyr"
 #endif
 
+#ifdef CYRIUS_TARGET_CX
+# A cx guest has no command line: cxvm reads the program from stdin and hands it no arguments
+# (`cyrius run prog.cyx` refuses them). No arm named cx until 6.7.19, so a program calling argv()
+# did not compile for cx ("undefined function(s) called (cx backend)"). 6.7.19's a8. CHANGELOG [6.7.19]
+
+# Nothing to read on cx: 0, the count of bytes read (a negative errno is a failure elsewhere).
+fn args_init() {
+    return 0;
+}
+
+# The number of command-line arguments: 0 on cx (cxvm passes none).
+fn argc() {
+    return 0;
+}
+
+# The nth command-line argument: 0 on cx for every n — argv's out-of-range answer on every target.
+fn argv(n) {
+    return 0;
+}
+#endif
+
 #ifdef CYRIUS_TARGET_LINUX
 include "lib/syscalls.cyr"
 include "lib/alloc.cyr"
+include "lib/mmap.cyr"
 
 var _args_base = 0;
 var _args_len = 0;
+
+# `n` bytes for the argument blob: a private anonymous mapping, which alloc_reset() never rewinds
+# (the blob was alloc()'d, so after a reset argc() counted the zeroed bytes as arguments and argv(n)
+# answered whatever the heap's next owner wrote there). Bounded by ALLOC_MAX as the heap blob was,
+# so lowering it still refuses a buffer (args_read_to_eof.tcyr's growth row). 0 when refused.
+# CHANGELOG [6.7.19]
+fn _args_map(n) {
+    if (n > ALLOC_MAX) { return 0; }
+    return mmap_anon(n);
+}
 
 # Copy `n` bytes from `src` to `dst` (non-overlapping): qwords, then the byte tail. A private
 # loop rather than lib/string.cyr's memcpy, so `include "lib/args.cyr"` brings no string names.
@@ -128,27 +163,29 @@ fn _args_copy(dst, src, n) {
     return 0;
 }
 
-# Read `fd` to EOF into a heap buffer of `cap` bytes that doubles whenever it fills, then publish
-# it as the argument blob. Returns the byte count, or a negative errno: the read's own, or -12
-# (ENOMEM) when a buffer cannot be allocated. On failure nothing is published — argc() never
-# describes a prefix. The loop is the fix: one read of a fixed buffer returned the first
-# 2,097,152 bytes of a longer command line with no error. CHANGELOG [6.7.12]
+# Read `fd` to EOF into a mapped buffer of `cap` bytes that doubles whenever it fills (each
+# outgrown buffer unmapped), then publish it as the argument blob. Returns the byte count, or a
+# negative errno: the read's own, or -12 (ENOMEM) when a buffer cannot be mapped. On failure
+# nothing is published — argc() never describes a prefix — and nothing stays mapped. The loop is
+# the fix: one read of a fixed buffer returned the first 2,097,152 bytes of a longer command line
+# with no error. CHANGELOG [6.7.12]; the mapping, CHANGELOG [6.7.19]
 fn _args_read_all(fd, cap) {
-    var buf = alloc(cap);
+    var buf = _args_map(cap);
     if (buf == 0) { return 0 - 12; }
     var n = 0;
     var r = 1;
     var nb = 0;
     while (r > 0) {
         if (n == cap) {
-            nb = alloc(cap * 2);
-            if (nb == 0) { return 0 - 12; }
+            nb = _args_map(cap * 2);
+            if (nb == 0) { cyr_munmap(buf, cap); return 0 - 12; }
             _args_copy(nb, buf, n);
+            cyr_munmap(buf, cap);
             buf = nb;
             cap = cap * 2;
         }
         r = sys_read(fd, buf + n, cap - n);
-        if (r < 0) { return r; }
+        if (r < 0) { cyr_munmap(buf, cap); return r; }
         n = n + r;
     }
     _args_base = buf;
@@ -156,15 +193,66 @@ fn _args_read_all(fd, cap) {
     return n;
 }
 
-# Initialize argument access by reading /proc/self/cmdline (the kernel's NUL-joined copy of
-# argv). Returns the bytes read, or a negative errno when the command line cannot be read (D7): the open's or the read's
-# -errno, or -12 when the buffer cannot be allocated — never 0 for a failure, since 0 is what
-# macOS answers on success. Reads to EOF: Linux's ARG_MAX is not 2 MiB but RLIMIT_STACK / 4 (up
-# to 6 MiB), which an unprivileged `ulimit -s` raises. The 2 MiB first buffer is heap-backed (a
-# 4 KB stack buffer truncated silently, CHANGELOG [5.9.5]); alloc() lazy-inits the heap, so this
-# can run first thing. The sys_* wrappers, not raw numbers: x86's open / read numbers are other
-# calls on aarch64 (CHANGELOG [6.0.9]). CHANGELOG [6.7.12]
+# The length of the NUL-terminated string at `s` (a private loop, as `_args_copy` is).
+fn _args_slen(s) {
+    var n = 0;
+    while (load8(s + n) != 0) { n = n + 1; }
+    return n;
+}
+
+# Copy the arguments the kernel placed on the initial stack (`sp0`: argc, then argv[]) into one
+# mapped blob, each NUL-terminated — the bytes /proc/self/cmdline holds — and publish it. Returns
+# the byte count (each argument's length + 1, what the /proc read answers), or -12 (ENOMEM) when
+# the blob cannot be mapped, publishing nothing. No argument (argc 0): 0, and argc() answers 0.
+# No open, no fd, no /proc: a chroot without /proc and a process with no free descriptor see their
+# whole command line (they saw argc() 0 and -2 / -24). CHANGELOG [6.7.21]
+fn _args_from_stack(sp0) {
+    var n = load64(sp0);
+    var total = 0;
+    var i = 0;
+    while (i < n) {
+        total = total + _args_slen(load64(sp0 + 8 + i * 8)) + 1;
+        i = i + 1;
+    }
+    if (total == 0) {
+        _args_base = 0;
+        _args_len = 0;
+        return 0;
+    }
+    var buf = _args_map(total);
+    if (buf == 0) { return 0 - 12; }
+    var o = 0;
+    var s = 0;
+    var l = 0;
+    i = 0;
+    while (i < n) {
+        s = load64(sp0 + 8 + i * 8);
+        l = _args_slen(s) + 1;
+        _args_copy(buf + o, s, l);
+        o = o + l;
+        i = i + 1;
+    }
+    _args_base = buf;
+    _args_len = total;
+    return total;
+}
+
+# Initialize argument access. A cycc-built Linux executable reads the arguments from its initial
+# stack, through the anchor its landing stored (`_args_sp0`; _args_from_stack above): never an open,
+# never /proc — an `object;` program linked by cyrld too, whose `_start` stores it. Where no landing
+# ran (`_args_sp0` is 0: a `shared;` / `object;` image loaded by a foreign host, and a `kernel;`
+# image) it reads /proc/self/cmdline (the kernel's NUL-joined copy of argv).
+# Returns the bytes read, or a negative errno when the command line cannot be read (D7): on the
+# /proc path the open's or the read's -errno; -12 when the buffer cannot be mapped — never 0 for a
+# failure, since 0 is what macOS answers on success. Reads to EOF: Linux's ARG_MAX is not 2 MiB but
+# RLIMIT_STACK / 4 (up to 6 MiB), which an unprivileged `ulimit -s` raises. The buffer is a mapping
+# (a 4 KB stack buffer truncated silently, CHANGELOG [5.9.5]; a heap one did not survive
+# alloc_reset(), CHANGELOG [6.7.19]), so this can run first thing. The sys_* wrappers, not raw
+# numbers: x86's open / read numbers are other calls on aarch64 (CHANGELOG [6.0.9]).
+# CHANGELOG [6.7.12] [6.7.21]
 fn args_init() {
+    var sp0 = _args_sp0;
+    if (sp0 != 0) { return _args_from_stack(sp0); }
     var fd = sys_open("/proc/self/cmdline", 0, 0);
     if (fd < 0) { return fd; }
     var n = _args_read_all(fd, 2097152);
@@ -172,9 +260,9 @@ fn args_init() {
     return n;
 }
 
-# Return the number of command-line arguments.
-# /proc/self/cmdline is exactly n bytes, each arg terminated by \0
-# (including empty args, which are a bare \0). Count = \0 bytes in [0,n).
+# Return the number of command-line arguments (0 before args_init).
+# The blob is exactly n bytes, each arg terminated by \0 (including empty args, which are a
+# bare \0), as /proc/self/cmdline holds them. Count = \0 bytes in [0,n).
 fn argc() {
     var base = _args_base;
     if (base == 0) { return 0; }
@@ -188,19 +276,24 @@ fn argc() {
     return count;
 }
 
-# Return pointer to the nth command-line argument string
+# Return a pointer to the nth command-line argument (NUL-terminated), or 0 when n is negative or
+# not below argc() — the answer on every target (6.7.19's a10). An argument is answered only once
+# its own NUL is found: argument n was taken to start after the nth NUL, so the NUL ending the last
+# argument started argument argc(), and argv(argc()) was a pointer one past the blob (an empty
+# string), and an empty blob's argv(0) answered the blob. CHANGELOG [6.7.19]
 fn argv(n) {
-    # Return pointer to nth null-terminated string
     var base = _args_base;
     if (base == 0) { return 0; }
+    if (n < 0) { return 0; }
     var blen = _args_len;
     var count: i64 = 0;
+    var start: i64 = 0;
     var i: i64 = 0;
-    if (n == 0) { return base; }
     while (i < blen) {
         if (load8(base + i) == 0) {
+            if (count == n) { return base + start; }
             count = count + 1;
-            if (count == n) { return base + i + 1; }
+            start = i + 1;
         }
         i = i + 1;
     }

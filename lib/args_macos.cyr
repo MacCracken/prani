@@ -11,7 +11,7 @@
 #     [rsp+8+i*8]=argv[i] (inline char* array), then NULL, then envp — EXACTLY
 #     like agnos/Linux ELF. The GPRs (rdi/rsi/rdx) are ZERO at entry, so cycc
 #     parks the init rsp in r15 (reserved from regalloc) as the FIRST landing
-#     instruction (`mov r15, rsp`, main_x86_macho.cyr / main.cyr), BEFORE the
+#     instruction (`mov r15, rsp`, `_x86_landing`), BEFORE the
 #     gvar-inits; _macho_argv_base()/argc()/argv()/_read_env read r15. (v6.4.59:
 #     the old `call _macho_capture_args` → _macho_init_rsp global path was retired
 #     — the capture ran AFTER the gvar-inits, so a `var r = main()` gvar-init read
@@ -45,8 +45,8 @@ fn _macho_argv_base() {
     #endif
 }
 
-# On Linux the equivalent fn reads /proc/self/cmdline; on macOS the entry
-# landing park (arm64 x28 / x86 r15) has already captured the init stack, so
+# On Linux the equivalent fn copies argv from the initial stack (6.7.21); on macOS the
+# entry landing park (arm64 x28 / x86 r15) has already captured the init stack, so
 # args_init is a no-op. Kept in the public API so caller code stays portable.
 fn args_init() {
     return 0;

@@ -137,8 +137,8 @@ cyrius bench -D PRANI_F32 tests/prani.bcyr    # the f32 build
 | `stream_wolf_howl_1s` | 1.019× | 0.997× |
 | `emotion_evaluate` | 1.000× | 1.301× |
 
-**The f64 build is 2.2.1's speed**, a median of medians of **1.001×**, every synthesis benchmark within 0.992–1.019×. Its code is
-2.2.1's: `src/f64/` spells each primitive as its builtin ([ADR-0010](adr/0010-two-float-formats.md)).
+**The f64 build is 2.2.1's speed**, a median of medians of **1.001×**, every synthesis benchmark within 0.992–1.019×. Its code was
+2.2.1's: through 2.3.3 `src/f64/` spelled each primitive as its builtin ([ADR-0010](adr/0010-two-float-formats.md)).
 
 **The f32 build is **1.085×** the f64 build today, and the cost is cycc's `#inline`,
 not f32 arithmetic.** Before the generated twins, the f64 build compiled the same
@@ -149,6 +149,52 @@ replay into a slot of its own, so a primitive costs a store and a load that the
 builtin does not. When cycc stops copying, the f32 build stops paying it.
 `crow_screech` and the stream run at parity, because most of their time is in svara,
 which is f64 in both.
+
+*Since 2.4.0:* cycc stopped copying in cyrius 6.7.23, and both builds compile the same
+source. The next section has the figures.
+
+### Both formats on cyrius 6.7.24 (2.4.0)
+
+> **Dated 2026-12-25.** Seven rounds on one host, each running 2.3.3 on cyrius 6.7.18
+> and 2.4.0 on 6.7.24 back to back in both formats, the fastest of the seven quoted. The
+> host was busy (load about 70 on 16 threads), so read the ratios, not the times.
+
+| Benchmark | f64: 2.4.0 ÷ 2.3.3 | f32: 2.4.0 ÷ 2.3.3 |
+|---|---:|---:|
+| `dcblocker_process (per-sample)` | 0.46× | 0.44× |
+| `prani_rng_next_f32 (per-sample)` | 0.66× | 0.59× |
+| `emotion_evaluate (per-frame)` | 0.66× | 0.50× |
+| `crvoice_vocalize wolf_howl_0.05s@8k` | 0.59× | 0.51× |
+| `wolf_howl_1s` | 0.54× | 0.56× |
+| `cat_purr_500ms` | 0.51× | 0.53× |
+| `cricket_stridulate_300ms` | 0.58× | 0.58× |
+| `dragon_roar_1s` | 0.58× | 0.52× |
+| `snake_hiss_500ms` | 0.62× | 0.55× |
+| `songbird_trill_500ms` | 0.53× | 0.51× |
+| `lion_roar_1s` | 0.53× | 0.51× |
+| `wolf_alarm_howl_1s` | 0.54× | 0.50× |
+| `bee_buzz_300ms` | 0.57× | 0.59× |
+| `crow_screech_500ms` | 0.53× | 0.58× |
+| `crocodilian_rumble_1s` | 0.54× | 0.52× |
+| `wolf_howl_shout_1s` | 0.53× | 0.51× |
+| `stream_wolf_howl_1s` | 0.50× | 0.53× |
+| `emotion_evaluate` | 0.59× | 0.50× |
+
+**Both builds take about half the time they did.** Instructions retired do not depend on
+the host's load, and say the same for the whole suite:
+
+| | f64 | f32 |
+|---|---:|---:|
+| 2.3.3 on cyrius 6.7.18 | 44,196 M | 45,848 M |
+| 2.3.3's source on cyrius 6.7.24, with its dependencies | 23,850 M | 24,214 M |
+| 2.4.0 | 23,371 M | 23,695 M |
+
+So the gain is the compiler's and svara's, and prani's own part of it is 2%: the
+glottal source each block no longer builds, and the buffers that no longer grow. The f32
+build runs **1.014×** the f64 build's instructions. `src/f64/` could go because the f64
+build runs 23,371 M through the primitives and 23,373 M with each spelled as its builtin.
+
+The comparison with the Rust below was not repeated.
 
 ### The Rust comparison, f32 against f32 (2.3.0)
 
@@ -278,8 +324,10 @@ gate.** What it buys is a gate nobody will be tempted to switch off.
 | `prani_ffi_voice_set_size` | **0 B** | an RTPC a host calls per frame, per creature (pins 2.0.3's F7) |
 | `emotion_evaluate` | ≤ **40 B/call** | one `PrEmotionOut`, which the caller receives — it is the result, not waste |
 | `emotion_evaluate_into`, `fatigue_modifiers_into`, `bridge_perturbation_from_urgency_into` | **0 B** | 2.2.1's per-frame forms: the caller owns the result struct |
-| `stream_fill_buffer` | ≤ **one `svara_glottal_new`** (560 B today) | the audio-callback path; prani's own share is **0 B**. **Was 8,800 B at 2.0.6.** Since 2.2.1 the first fill is held to the same bar (10,504 B at 2.2.0, when it built the tract) |
-| `crvoice_vocalize` | **sub-linear in duration** | allocation may scale with the audio produced, never with the number of calls |
+| `stream_fill_buffer` | **0 B** | the audio-callback path, the first fill included. **Was 8,800 B at 2.0.6** and up to 560 B at 2.3.3 |
+| `crvoice_vocalize` | **its samples + ≤ 12 KB** | the returned buffer takes its room once since 2.4.0; the rest is the tract. A 1 s howl at 44.1 kHz retains 363,144 B, from 1,095,760 at 2.3.3 |
+| `stream_next_block`, the two spatial effects | **one vec of the output's length** | exact |
+| a bout, a chorus | **their calls + one vec of the output's length** | exact; a chorus keeps 48 B more |
 
 Every budget carries a **control** — a `<= N` assertion passes trivially if the
 path never runs — and the `crvoice_vocalize` budget is expressed as the marginal
@@ -287,19 +335,12 @@ cost of doubling the duration rather than an absolute byte count, so it cancels
 fixed setup and survives any buffer-growth change while still catching per-block
 overhead being retained.
 
-⚠ **`stream_fill_buffer`'s residual is a behaviour question, not a perf one.** It
-is one `svara_glottal_new` per block. Since 2.2.1 that block is the stream's own
-20 ms (882 samples at 44.1 kHz, ADR-0009), not the host's buffer, so a 512-sample
-fill retains one source or none: 560, 560, 0, 560, 0 B across a 2205-sample drain.
-The source has been 512 B through svara 3.6.0, 488 B once svara
-3.6.3 reused a 24 B scratch, and 560 B since svara 3.13.0 added a tilt memo and a
-tone's state to the source. Since 2.1.2 the gate measures that one source in the
-suite rather than writing its size down, so prani's share is held at 0 B while
-svara's object may change size. Caching the source looks free, but
-a fresh source resets its phase and jitter/shimmer state where a cached one
-carries them forward — the audio changes. The oracle rebuilt per block too, so
-rebuilding is parity-correct; closing it needs a decision that the continuity
-change is wanted.
+**`stream_fill_buffer` retained one svara glottal source per 20 ms block through 2.3.3**,
+560 B of it: 560, 560, 0, 560, 0 B across a 2,205-sample drain. Keeping one source and
+carrying it on would have changed the audio, because a new source starts with a fresh
+phase, jitter and shimmer. svara 3.15.0's `svara_glottal_restart` puts a source exactly
+where a new one starts, so since 2.4.0 the tract keeps one, each block restarts it, and
+the samples are the ones a new source gave.
 
 The two rows that started this, still asserted in `tests/hardening.tcyr` as O1/O2:
 

@@ -14,8 +14,8 @@ cyrius build -D PRANI_F32 docs/examples/basic.cyr build/examples/basic32
 Their arithmetic is the `pr_*` primitives (`pr_from(44100)`, `pr_div`, `pr_lt`),
 their constants are `#ifdef PRANI_F32` pairs, and what they print is widened with
 `pr_to64` for `fmt_float`. So the same file builds in the f64 build and, under
-`-D PRANI_F32`, in the f32 build, and CI runs both. A call into svara directly (the
-streaming example's allocation reference) widens its arguments, because svara is f64
+`-D PRANI_F32`, in the f32 build, and CI runs both. No example calls svara directly
+(since 2.4.0); a call that does widens its arguments with `pr_to64`, because svara is f64
 in both.
 
 Each example includes the dependency bundles and **`dist/prani.cyr`** — the
@@ -48,7 +48,6 @@ species tag rendered audio and reported success (fixed in 2.0.6, pinned as F13 i
 `tests/hardening.tcyr`), and `stream_fill_buffer` retained **8,800 bytes per
 call** on the path advertised for audio callbacks — ~757 KB/s at 44100 Hz with
 512-sample blocks, retained for the life of the process (fixed in 2.0.10, down to
-one `svara_glottal_new` per fill, prani's own share 0 B, and budgeted in
-`tests/allocbudget.tcyr`; since 2.2.1 one per 20 ms block, so a 512-sample fill
-retains that or nothing). That is the argument for
+one svara glottal source per block, and budgeted in `tests/allocbudget.tcyr`; since
+2.4.0 a fill retains nothing at all). That is the argument for
 examples as a gate rather than a nicety.

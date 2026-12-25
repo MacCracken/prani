@@ -1,0 +1,1069 @@
+# freelist.cyr — allocator with individual free
+# Usage: include "lib/freelist.cyr"
+# Includes its own definers: syscalls.cyr (SYS_MMAP, SYS_MUNMAP), mmap.cyr (PROT_*),
+# atomic.cyr (the lock), and since 6.6.18 poison.cyr (the poison core: fill, redzones, the
+# fl live list), which itself includes alloc.cyr. `include "lib/freelist.cyr"` alone
+# compiles (6.6.7).
+#
+# ⛔ FAILURE IS 0, NEVER A FAULT (6.6.7). `fl_alloc` / `fl_calloc` return 0 when the
+# request is <= 0 or the kernel refuses the mapping, like `alloc()`. Before 6.6.7 the
+# raw `_fl_mmap` result (-ENOMEM on Linux/Darwin, 0 on agnos/PE) was stored through,
+# so a refused mapping SIGSEGV'd at 0xfffffffffffffff4 and every consumer's `== 0`
+# guard (sigil's argon2 wrappers, its policy reader) was dead code. CHANGELOG [6.6.7]
+#
+# Segregated free-list allocator. Allocations are rounded up to
+# size classes (16, 32, 64, 128, 256, 512, 1024, 2048, 4096).
+# Each class has a singly-linked free list. A large allocation
+# (>4096) is a mapping of its own; a freed one of up to 256 KB is
+# kept for the next allocation its size (the large-block cache below).
+#
+# Layout per block: { next_free: i64, size_class: i64, data... }
+# Header = 16 bytes. Returned pointer skips the header.
+#
+# ✅ THREAD-SAFE since v6.5.19. `fl_alloc` / `fl_calloc` / `fl_free` / `fl_init` may
+# be called from any number of threads with no external synchronisation. A single
+# process-wide CAS spinlock (`_fl_lock`) serialises the free-list splice, the arena
+# bump, the arena refill and the large-block cache; it costs nothing until threads
+# actually exist (the `_threads_active` gate). The large path's mmap and munmap run
+# outside it.
+#
+# ⚠ Prior to v6.5.19 it was NOT, and said nothing. Filed by majra (2026-08-10) after
+# an intermittent CI failure in `test_relay_receive_is_reentrant`: two threads popped
+# the SAME block off `_fl_heads[cls]`, so one sender's message carried another
+# sender's sequence number and the relay's dedup logic — freshly audited, correctly
+# mutexed — took the blame. That is the shape of the whole defect: the corruption
+# never presents at the allocation, it presents as wrong data in the consumer's
+# structures arbitrarily far away.
+#
+# Five races, not one; the filing quotes only the second:
+#   R1  fl_init's check-then-set — two threads both zero all 9 heads, wiping a peer's
+#       already-pushed block.
+#   R2  the free-list POP — load head / read head->next / store head->next: the same
+#       block handed to two callers. THE FILED ONE.
+#   R3  the free-list PUSH — a lost push, and after R2 double-issues a block, a
+#       self-linked `blk->next == blk`.
+#   R4  the arena bump `ptr = _fl_arena_pos; _fl_arena_pos = ptr + bsize` — the same
+#       shape as the `_heap_ptr` race alloc.cyr closed at v6.0.64, and measurably the
+#       dominant source, not R2.
+#   R5  the arena REFILL — three globals published non-atomically across an mmap
+#       syscall, a ~2 µs unlocked window (~1000× wider than R2/R4). Line 110's compare
+#       loads `_fl_arena_pos` and `_fl_arena_end` at different times, so a thread can
+#       measure a stale pos against a fresh end, conclude the chunk has room when it
+#       does not, and return a block that RUNS OFF THE END of its mapping. It also
+#       orphans a whole 64 KB chunk per collision.
+#
+# ⚠ It does NOT reliably SIGSEGV, so do not test for a crash: consecutive anonymous
+# mmaps land adjacent (measured, 64 KB apart), so an off-the-end block lands in a
+# neighbouring MAPPED chunk — silent cross-block corruption. 0 faults in 80 attempts.
+#
+# This closes the second half of a fix that only ever shipped once. The June filing
+# (2026-06-04-cyrius-global-allocator-not-thread-safe, closed v6.0.64) is the same
+# race class; it locked `alloc()` and left its sibling in the same stdlib unlocked,
+# and two months later a different consumer re-filed it. Documentation had already
+# been tried and had already failed: lib/patra.cyr:245 and lib/sigil.cyr:5621 both
+# describe the hazard, and sigil did not merely document it — it moved sha256,
+# sha512, ed25519_sign, the AES-GCM key schedules and Argon2 OFF fl_alloc onto banked
+# static buffers because concurrent TLS handshakes raced the freelist. majra is the
+# third consumer to hit it and the first two contorted around it inside the stdlib.
+# There is also no safe alternative to point a consumer at: `alloc()` is thread-safe
+# but has no `free()`, which is the entire reason this allocator exists.
+# See CHANGELOG [6.5.19].
+#
+# >>> include "lib/mmap.cyr"
+
+# 6.6.7: SYS_MMAP / SYS_MUNMAP come from the syscall peer. Without this include a bare
+# `include "lib/freelist.cyr"` was a HARD compile error (`undefined variable 'SYS_MMAP'`);
+# every consumer had been including syscalls.cyr first. include-once dedupes.
+include "lib/syscalls.cyr"
+
+# v6.0.52: explicit include of mmap.cyr for the PROT_READ/PROT_WRITE enum used
+# in the large-allocation mmap path below. Previously free-rode on the Linux
+# closure pulling mmap.cyr transitively, which broke under CYRIUS_TARGET_WIN
+# (`undefined PROT_READ` on a Windows cross-build). include-once dedupes.
+include "lib/mmap.cyr"
+
+# v6.5.19: atomic_cas + the shared `_threads_active` flag for the lock below.
+# Costs nothing anywhere — every existing freelist consumer already had atomic.cyr
+# in its include closure (via alloc.cyr). lib/sync.cyr's futex mutex was the other
+# candidate and is NOT used: it is absent from 3 of the 8 closures (the .tcyr, the
+# bench and the fuzz harness), it is Linux-only (Darwin has no futex — a blocking
+# lock degrades to a spinlock on 2 of 4 targets anyway), and it measured 474-562 ns
+# per contended alloc/free pair against the spinlock's 166-315. Same conclusion
+# alloc.cyr reached at v6.0.64, for the same reasons.
+include "lib/atomic.cyr"
+
+# 6.6.18: the poison core — the settable fill byte, the shared fill / check helpers and the
+# report. Poison mode used to be a freelist-only feature with its fill a constant in three
+# places here; every poisoning allocator now shares one core. It is NOT compiler source and
+# costs nothing until poison mode is on. CHANGELOG [6.6.18]
+include "lib/poison.cyr"
+
+# Size classes: 16 32 64 128 256 512 1024 2048 4096 — one list head (an i64) per class. 6.7.9: the
+# table was a bare top-level `var _fl_heads[72]`, which is 72 SLOTS (576 B) for 9 heads.
+const _FL_NCLASSES = 9;
+var _fl_heads: i64[_FL_NCLASSES];
+var _fl_init = 0;
+
+# Arena for small allocations (64KB chunks via mmap)
+var _fl_arena = 0;
+var _fl_arena_pos = 0;
+var _fl_arena_end = 0;
+var FL_ARENA_SIZE = 65536;
+
+# ================================================================
+# The large-block cache (6.7.22)
+# ================================================================
+# Every block over 4096 bytes used to be mapped at fl_alloc and unmapped at fl_free, so a buffer
+# a program cycles paid two syscalls and a page fault per page each time: 60 us for 144 KB.
+# fl_free now keeps the mapping of a block of up to _FL_BIG_MAX bytes, at most _FL_BIG_BUDGET
+# bytes of mappings in all; fl_alloc takes a kept one before it maps. CHANGELOG [6.7.22]
+#
+# A bucket is a mapping length in 4 KB pages. Lengths go up in steps of 1, 2, 4 and 8 pages (to 8,
+# 16, 32 and _FL_BIG_PAGES), so requests a little apart share a bucket and no mapping is more than
+# a quarter longer than its request needs. The block's total word keeps request + 16, so
+# fl_capacity still answers the request; _fl_map_len gives the mapped length back from it.
+#
+# ⚠ A reused block holds what its last owner left, as a size-class block always has: blk+0 is 1 in
+# one (0 in a fresh mapping), which is how fl_calloc knows that it owes the zeroing.
+# ⚠ Poison mode uses the cache in neither direction: there a large block is always its own fresh
+# mapping, of its exact size, and its free always unmaps, so a use after free and an overrun past
+# its last page still fault.
+const _FL_BIG_MAX = 262144;
+const _FL_BIG_PAGES = 72;          # _FL_BIG_MAX + the 16-byte header: 65 pages, 72 in steps of 8
+const _FL_BIG_BUDGET = 2097152;
+# One list head per length, linked through blk+0. Zero from the start and never set by an
+# initializer or by _fl_init_locked, which a first small allocation runs after large frees.
+var _fl_big: i64[_FL_BIG_PAGES + 1];
+var _fl_big_bytes = 0;             # the mapped bytes on those lists
+# Bits 48..55 of a kept block's total word. A total never reaches them, so a second fl_free of a
+# block still in the cache is told from a first one; the top byte stays 0 (a plain block's).
+const _FL_ST_KEPT = 0x52;
+
+# ================================================================
+# Freelist lock (v6.5.19) — see the R1-R5 list in the header
+# ================================================================
+# Its OWN lock, deliberately not alloc.cyr's `_alloc_lock`: the two allocators share
+# no state, so one lock would serialise them against each other for nothing, and a
+# non-recursive spinlock shared between them would deadlock the moment either grew a
+# call into the other.
+var _fl_lock = 0;
+
+# Acquire the freelist spinlock (busy-wait until the 0→1 CAS wins).
+#
+# ⚠ NO `atomic_fence()` here, unlike alloc.cyr's twin — and that is a correction,
+# not an omission. `atomic_cas` carries ACQUIRE-RELEASE ordering on BOTH arches
+# since the aarch64 atomics-barrier bug/v6.1.38 (x86 `lock cmpxchg` is seq-cst; aarch64 uses ldaxr/stlxr),
+# so an acquire fence after a winning CAS is pure cost. alloc.cyr:59 still calls it
+# "a cheap near-no-op": measured on this hardware, `atomic_fence()` is ~22 ns — an
+# out-of-line call emitting `mfence`, about 2× the whole CAS, and 83 % of the cost
+# of the lock. Fenced both sides the alloc/free pair costs 142.6 ns against 25.4 ns
+# unlocked (5.6×); without the redundant fences, 49.3 ns (1.94×).
+fn _fl_lock_acquire(): i64 {
+    #ifdef CYRIUS_ARCH_X86
+    while (atomic_cas(&_fl_lock, 0, 1) == 0) { }
+    #endif
+    #ifdef CYRIUS_ARCH_AARCH64
+    while (atomic_cas(&_fl_lock, 0, 1) == 0) { }
+    #endif
+    return 0;
+}
+
+# Release the freelist spinlock.
+#
+# ⚠ The store must be a RELEASE: aarch64's plain `str` carries no ordering at all, so
+# the critical section's `_fl_heads` / `_fl_arena_pos` writes could be observed AFTER
+# the lock drops and the next acquirer would splice a stale head. atomic_store_release
+# is `stlr` there (it was a full `dmb ish` + `str`) and a plain store on x86, whose TSO
+# model already makes every store a release (the Linux kernel's x86 `spin_unlock` is a
+# `mov`). CHANGELOG [6.7.20]
+fn _fl_lock_release(): i64 {
+    atomic_store_release(&_fl_lock, 0);
+    return 0;
+}
+
+# Initialize the freelist allocator, with `_fl_lock` ALREADY HELD.
+# Split out because fl_alloc must run it inside its own critical section and the
+# spinlock is not recursive — calling the public fl_init() from there self-deadlocks
+# the instant a second thread exists.
+fn _fl_init_locked(): i64 {
+    if (_fl_init == 1) { return 0; }
+    var i = 0;
+    while (i < _FL_NCLASSES) {
+        store64(&_fl_heads + i * 8, 0);
+        i = i + 1;
+    }
+    _fl_init = 1;
+    return 0;
+}
+
+# Initialize the freelist allocator. Optional (fl_alloc self-initialises) and safe
+# to call from any thread. R1: the pre-v6.5.19 check-then-set let two threads both
+# run the zeroing loop, wiping a head a peer had already pushed onto.
+fn fl_init(): i64 {
+    if (_threads_active != 0) { _fl_lock_acquire(); }
+    _fl_init_locked();
+    if (_threads_active != 0) { _fl_lock_release(); }
+    return 0;
+}
+
+# ================================================================
+# Fork (6.7.19) — every allocator lock held across the fork
+# ================================================================
+# fork copies only the calling thread. A lock another thread holds at that moment stays held
+# in the child, where no thread will ever release it, so the child's first fl_alloc / alloc()
+# spins for ever (bote, 2026-11-02: 13 of 24 children hung). These take EVERY allocator lock
+# before the fork (this file's, the poison core's and alloc()'s, in that order — no path
+# nests any two of them, so no order can deadlock against an allocation) and release them on
+# both sides after it. In the child the forking thread is the only thread, so it may release
+# what it took. Without threads all three are no-ops. They are a superset of lib/alloc.cyr's
+# alloc_fork_prepare / alloc_fork_release: call one pair, never both (the spinlocks are not
+# recursive). CHANGELOG [6.7.19]
+
+# Take every allocator lock before a fork made by hand; pair it with fl_fork_release() on both
+# sides of the fork. Returns 0.
+fn fl_fork_prepare(): i64 {
+    if (_threads_active != 0) { _fl_lock_acquire(); }
+    _poison_lock_acquire();
+    _alloc_lock_acquire();
+    return 0;
+}
+
+# Release what fl_fork_prepare() took, in the parent and in the child alike. Returns 0.
+fn fl_fork_release(): i64 {
+    _alloc_lock_release();
+    _poison_lock_release();
+    if (_threads_active != 0) { _fl_lock_release(); }
+    return 0;
+}
+
+# sys_fork() with every allocator lock held across it: the child may allocate at once, from a
+# program whose other threads were allocating when it forked. Returns what sys_fork returns:
+# the child's pid in the parent, 0 in the child, a negative value when the fork failed (-38 on
+# Windows, which has no fork). The locks are released on every path.
+fn fork_safe(): i64 {
+    fl_fork_prepare();
+    var pid = sys_fork();
+    fl_fork_release();
+    return pid;
+}
+
+# Map size to class index (0-8) or -1 for large
+fn _fl_class(size): i64 {
+    if (size <= 16) { return 0; }
+    if (size <= 32) { return 1; }
+    if (size <= 64) { return 2; }
+    if (size <= 128) { return 3; }
+    if (size <= 256) { return 4; }
+    if (size <= 512) { return 5; }
+    if (size <= 1024) { return 6; }
+    if (size <= 2048) { return 7; }
+    if (size <= 4096) { return 8; }
+    return 0 - 1;
+}
+
+# Class index to actual block size (including 16-byte header)
+fn _fl_block_size(cls): i64 {
+    if (cls == 0) { return 32; }
+    if (cls == 1) { return 48; }
+    if (cls == 2) { return 80; }
+    if (cls == 3) { return 144; }
+    if (cls == 4) { return 272; }
+    if (cls == 5) { return 528; }
+    if (cls == 6) { return 1040; }
+    if (cls == 7) { return 2064; }
+    if (cls == 8) { return 4112; }
+    return 0;
+}
+
+# mmap flags for an anonymous private mapping. CRITICAL cross-target gotcha
+# (v6.0.75): MAP_ANON is target-specific — Darwin's is 0x1000, Linux's
+# MAP_ANONYMOUS (lib/mmap.cyr) is 0x20. The freelist is ONE shared file
+# across targets (unlike the bump allocator, which dispatches to
+# alloc_macos.cyr), so it must pick the right value itself. Using the Linux
+# 0x20 on Darwin made every freelist mmap return MAP_FAILED → the first
+# store SIGSEGV'd, which crashed EVERY fl_alloc consumer — all of sigil's
+# crypto (sha256/x25519/hex_decode), so the entire TLS/crypto stack was
+# non-functional on macOS (found by the .75 cross-OS lib-test). The bump
+# allocator already used 0x1002 = MAP_PRIVATE|MAP_ANON(0x1000) in
+# alloc_macos.cyr. See CHANGELOG [6.0.75].
+fn _fl_map_flags(): i64 {
+    #ifdef CYRIUS_TARGET_MACOS
+    return MAP_PRIVATE | 0x1000;
+    #endif
+    return MAP_PRIVATE | MAP_ANONYMOUS;
+}
+
+# v6.3.31: agnos `mmap#27` is SINGLE-ARG — the kernel reads the length from arg1
+# (rdi) and always returns an anonymous R/W mapping (addr/prot/flags/fd/off ignored:
+# `kernel/core/syscall.cyr` does `if (num == 27) return sys_mmap(arg1)`). The
+# Linux/BSD 6-arg form passes length in arg2 (rsi) with addr=0 in arg1, so on agnos
+# the length lands as arg1=0 → the kernel sees length 0 → mmap returns 0 → the
+# caller's first `store64` derefs NULL → SIGSEGV on EVERY agnos `fl_alloc` consumer
+# (libro's audit chain `chain_new→fl_alloc`, sigil's sha256/x25519/hex_decode). The
+# freelist is ONE shared file across targets, so — exactly like `_fl_map_flags`
+# handles the macOS MAP_ANON divergence — it must dispatch the mmap ABI itself.
+# See issue 2026-07-02-freelist-agnos-mmap-abi.
+fn _fl_mmap(length): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return syscall(SYS_MMAP, length);          # agnos mmap#27: length in arg1, anon R/W
+    #endif
+    # cx: -1, so _fl_arena_alloc and fl_alloc's large path (`<= 0`) answer 0. cxvm cannot map
+    # guest memory; the raw mmap handed back a HOST address and the first store faulted the VM
+    # — 6.7.12's D13 arm (lib/mmap.cyr cyr_mmap), which this raw path missed. CHANGELOG [6.7.14]
+    #ifdef CYRIUS_TARGET_CX
+    return 0 - 1;
+    #endif
+    var prot = PROT_READ | PROT_WRITE;
+    var flags = _fl_map_flags();
+    return syscall(SYS_MMAP, 0, length, prot, flags, 0 - 1, 0);
+}
+
+# The length in pages, and so the bucket, of the mapping a large block of `total` bytes (its
+# header included) gets; 0 when the block is too large to keep.
+fn _fl_big_pages(total): i64 {
+    if (total <= 0) { return 0; }
+    if (total > _FL_BIG_MAX + 16) { return 0; }
+    var pg = (total + 4095) / 4096;
+    if (pg <= 8) { return pg; }
+    if (pg <= 16) { return (pg + 1) & (0 - 2); }
+    if (pg <= 32) { return (pg + 3) & (0 - 4); }
+    return (pg + 7) & (0 - 8);
+}
+
+# The bytes mapped for a large plain block of `total` bytes: what fl_alloc maps and _fl_unmap must
+# release, or the tail pages leak. A poisoned one is mapped at `total` itself.
+fn _fl_map_len(total): i64 {
+    var pg = _fl_big_pages(total);
+    if (pg == 0) { return total; }
+    return pg * 4096;
+}
+
+# Take a kept mapping for a large block of `total` bytes, its header rewritten for this request,
+# or 0 when none has the length (or poison mode is on). The pop is R2's shape: the load, the
+# read-next and the store are one unit under the lock.
+fn _fl_big_take(total): i64 {
+    if (_fl_poison == 1) { return 0; }
+    var pg = _fl_big_pages(total);
+    if (pg == 0) { return 0; }
+    if (_threads_active != 0) { _fl_lock_acquire(); }
+    var blk = load64(&_fl_big + pg * 8);
+    if (blk != 0) {
+        store64(&_fl_big + pg * 8, load64(blk));
+        _fl_big_bytes = _fl_big_bytes - pg * 4096;
+    }
+    if (_threads_active != 0) { _fl_lock_release(); }
+    if (blk == 0) { return 0; }
+    store64(blk, 1);                   # reused: its bytes are the last owner's
+    store64(blk + 8, total);
+    return blk;
+}
+
+# Unlink kept mappings until `pg` more pages fit the budget, the longest first, and return them
+# chained through blk+0 (0 = none). Without it the first 2 MB a program freed would hold the cache
+# for good and every later size would map and unmap as before. Never from bucket `pg` itself: that
+# would unmap one block to keep its twin. Nothing at all when bucket `pg` alone fills the budget: the
+# block will not be kept then, and the other sizes would be dropped for nothing.
+# ⚠ CALLER MUST HOLD `_fl_lock`.
+fn _fl_big_evict(pg): i64 {
+    var len = pg * 4096;
+    if (_fl_big_bytes + len <= _FL_BIG_BUDGET) { return 0; }
+    var own = len;
+    var b = load64(&_fl_big + pg * 8);
+    while (b != 0) {
+        own = own + len;
+        b = load64(b);
+    }
+    if (own > _FL_BIG_BUDGET) { return 0; }
+    var out = 0;
+    var i = _FL_BIG_PAGES;
+    while (i > 0 && _fl_big_bytes + len > _FL_BIG_BUDGET) {
+        var v = load64(&_fl_big + i * 8);
+        if (v == 0 || i == pg) {
+            i = i - 1;
+        } else {
+            store64(&_fl_big + i * 8, load64(v));
+            _fl_big_bytes = _fl_big_bytes - i * 4096;
+            store64(v, out);
+            out = v;
+        }
+    }
+    return out;
+}
+
+# Keep the mapping of a freed large block of `total` bytes, or release it when it is too large,
+# poison mode is on, or its own length already fills the budget. Returns 0, or the -errno of a
+# mapping (this one, or one evicted to make room) the kernel refused to release.
+fn _fl_big_give(blk, total): i64 {
+    var pg = _fl_big_pages(total);
+    if (pg == 0 || _fl_poison == 1) { return _fl_unmap(blk, total); }
+    if (_threads_active != 0) { _fl_lock_acquire(); }
+    var out = _fl_big_evict(pg);
+    if (_fl_big_bytes + pg * 4096 <= _FL_BIG_BUDGET) {
+        store64(blk + 8, total | (_FL_ST_KEPT << 48));
+        store64(blk, load64(&_fl_big + pg * 8));
+        store64(&_fl_big + pg * 8, blk);
+        _fl_big_bytes = _fl_big_bytes + pg * 4096;
+    } else {
+        store64(blk, out);
+        out = blk;
+    }
+    if (_threads_active != 0) { _fl_lock_release(); }
+    # The munmaps run outside the lock: nothing else can reach an unlinked block.
+    var r = 0;
+    while (out != 0) {
+        var nx = load64(out);
+        var u = _fl_unmap(out, load64(out + 8) & 0xFFFFFFFFFFFF);
+        if (u < 0) { r = u; }
+        out = nx;
+    }
+    return r;
+}
+
+# Allocate from arena (bump within mmap'd chunk).
+# ⚠ CALLER MUST HOLD `_fl_lock` — this is R4 (the bump) and R5 (the refill), the two
+# widest windows in the file. The mmap runs inside the lock: peers spin for ~2 µs,
+# which is the same trade alloc.cyr's `_linux_new_chunk` makes, and the kernel
+# serialises concurrent mmap on the process anyway.
+# Returns 0 when a refill mapping is refused. ⚠ The arena globals are assigned only AFTER
+# the mapping is checked (`<= 0`: -errno on Linux/Darwin, 0 on agnos/PE), so a failed
+# refill leaves the old arena untouched and a later call can retry. CHANGELOG [6.6.7]
+fn _fl_arena_alloc(bsize): i64 {
+    if (_fl_arena_pos + bsize > _fl_arena_end) {
+        # Need new arena chunk
+        var na = _fl_mmap(FL_ARENA_SIZE);
+        if (na <= 0) { return 0; }
+        _fl_arena = na;
+        _fl_arena_pos = na;
+        _fl_arena_end = na + FL_ARENA_SIZE;
+    }
+    var ptr = _fl_arena_pos;
+    _fl_arena_pos = _fl_arena_pos + bsize;
+    return ptr;
+}
+
+# ── v6.5.28: POISON MODE (fuzz/test only) ──
+#
+# ⛔ WHY. `cyrius fuzz` could not see an out-of-bounds READ — the bug class fuzzing is best at.
+# A fresh mmap is kernel-zeroed and a recycled block holds old heap contents, so an overread
+# returns *plausible* bytes and the harness sails past it. sit's `.git` packfile delta
+# interpreter leaked heap memory for three minor versions with a fuzz suite running over it
+# (2026-08-18-fuzz-cannot-see-oob-reads-from-sit). No cyrius defect — a tooling blind spot
+# that applies to every consumer in the ecosystem.
+#
+# The filing asks for redzones + a fill pattern and explicitly says full ASAN-grade shadow
+# memory is NOT required: "even redzone poisoning plus a fill pattern would have caught the
+# sit defect: the leaked bytes would have been the pattern rather than heap contents, and a
+# harness asserting 'output contains no poison bytes' turns an invisible overread into a loud
+# one." That is exactly what this implements.
+#
+# ⚠ SCOPE (6.6.18): this file's blocks — the alloc-side fill, both redzones, the live list and
+# quarantine-on-free. Under CYRIUS_POISON lib/alloc.cyr's alloc() and arenas are redzoned too
+# (Linux, macOS, Windows; not agnos / cx), and a consumer's own allocation seam can adopt
+# lib/poison.cyr's poison_alloc / poison_allocator(). Under the compile flag a redzone
+# overWRITE is FATAL (report line, exit 86); with only a run-time fl_poison_enable() it is
+# COUNTED — assert `fl_poison_violations() == 0` or `poison_sweep() == 0` to see it.
+#
+# ⚠ NEVER READS THE ENVIRONMENT AT RUN TIME. An allocator reading an env var would drag in a
+# parse dependency it should not have. It is switched on at COMPILE time by the
+# `CYRIUS_POISON` predefine (below), or by a harness calling `fl_poison_enable()`.
+var _fl_poison = 0;
+
+# v6.5.29 — `CYRIUS_POISON=1` at COMPILE time turns the mode on for the whole program, which
+# is what `cyrius fuzz --poison` sets. Without it a harness has to call `fl_poison_enable()`
+# itself, and the filed gap is precisely that every consumer's existing harnesses do not.
+# Spelled as a top-level initializer: a top-level `var` initialised by a call runs at startup
+# in declaration order, after `_fl_poison = 0` above and before any consumer statement that
+# follows the include. (This comment used to say the parser has no `#else` / `#ifndef`; it
+# has had both since v5.6.1.)
+#ifdef CYRIUS_POISON
+var _fl_poison_default_on = fl_poison_enable();
+#endif
+
+# Turn on poison fill. Call once from a fuzz harness before exercising the code under test.
+fn fl_poison_enable(): i64 { _fl_poison = 1; return 0; }
+# Turn it back off (so one harness cannot leak the mode into an unrelated benchmark).
+fn fl_poison_disable(): i64 { _fl_poison = 0; return 0; }
+# 1 when poison fill is active.
+fn fl_poison_active(): i64 { return _fl_poison; }
+# The fill byte. Exposed so a harness can assert "the output contains no poison bytes"
+# without hardcoding the constant. 6.6.18: it is the poison core's CURRENT fill
+# (`poison_fill_set` changes it; default 0xA5), no longer a constant.
+fn fl_poison_byte(): i64 { return poison_fill(); }
+
+# v6.5.29 — REDZONE + QUARANTINE. `.28` shipped the alloc-side FILL and deferred these two,
+# stating that a free-side poison "needs the block's original size, and the size-class path
+# stores only its class". ⛔ That reasoning was wrong and it is worth recording why, because
+# it deferred the more valuable half of the filing (shipped in CHANGELOG [6.5.29]): the class
+# DOES yield the block's capacity (`_fl_block_size(cls) - 16`), and filling the WHOLE capacity
+# on free is not merely possible, it is strictly SAFER than filling the requested size — it
+# cannot leave a live tail unpoisoned. Quarantine needed no size at all.
+#
+# The redzone genuinely does need the requested size, and the class table has ZERO slack
+# (`_fl_class(16) = 0`, capacity exactly 16), so poison mode BUMPS THE CLASS: it classifies
+# `size + _FL_POVH` instead of `size`. That costs a class step or two per allocation in a
+# fuzz-only mode, with no change to the plain layout and therefore no heap-layout change.
+#
+# 6.6.18 — the poisoned layout gained a LEADING redzone and a live list, so an underwrite is
+# seen and a block that is never freed is checked by poison_sweep() (the v6.5.29 layout had a
+# trailing redzone only, checked only at fl_free, and `load8(p - 1)` read the cls header):
+#     blk+0     free-list next (0 while allocated)
+#     blk+8     cls / total — unchanged, so capacity and the free path work as before
+#     blk+16    prev on the fl live list  ┐ lib/poison.cyr owns the list, under _poison_lock
+#     blk+24    next on the fl live list  ┘
+#     blk+32    meta: size | kind 3 << 48 | REPORTED bit 54 | fill << 56 (the fill it was ARMED with)
+#     blk+40    leading redzone, _POISON_RZ bytes of fill
+#     u = blk+40+RZ   the user's `size` bytes
+#     u+size    trailing redzone, fill to the end of the capacity (>= RZ bytes)
+#
+# ⛔ POISONED-NESS IS DECODED FROM THE BLOCK, NEVER FROM `_fl_poison`. The mode can be toggled
+# at run time, so a block can be allocated in one mode and freed in the other; deciding the
+# layout from the current flag would push a poisoned block at the wrong header (or a plain one
+# at a fake one) and corrupt the free list. The byte just below the user pointer tells them
+# apart: in a poisoned block it is the last leading-redzone byte, a NONZERO fill; in a plain
+# block it is the top byte of the cls/total word, which is ZERO (cls 0..8, total < 2^56).
+# That is why poison_fill_set() refuses 0.
+var _FL_POVH = 88;     # prev + next + meta (24) + leading RZ + trailing RZ (2 x _POISON_RZ)
+var _FL_PHDR = 40;     # blk -> leading redzone: free-next, cls, prev, next, meta
+
+# Count of redzone violations observed at free. A harness asserts this is 0.
+var _fl_poison_viol = 0;
+# How many redzone violations have been detected since the counter was last reset.
+fn fl_poison_violations(): i64 { return _fl_poison_viol; }
+# Reset the violation counter (so one harness cannot inherit another's tally).
+fn fl_poison_reset(): i64 { _fl_poison_viol = 0; return 0; }
+
+# Usable capacity of the block `ptr` belongs to, in bytes (payload only, header excluded).
+fn _fl_capacity(blk): i64 {
+    var cls = load64(blk + 8);
+    if (cls > 8) { return cls - 16; }
+    return _fl_block_size(cls) - 16;
+}
+
+# Arm a freshly-handed-out block in the poisoned layout: record size + fill, write both
+# redzones, publish it on the fl live list. The capacity has already been filled. Returns the
+# user pointer.
+fn _fl_redzone_arm(blk, size): i64 {
+    var fill = poison_fill();
+    store64(blk + 32, size | (3 << 48) | (fill << 56));
+    _poison_set(blk + _FL_PHDR, _POISON_RZ, fill);
+    var u = blk + _FL_PHDR + _POISON_RZ;
+    _poison_set(u + size, blk + 16 + _fl_capacity(blk) - u - size, fill);
+    _poison_lock_acquire();
+    _poison_fl_link(blk);
+    var sw = _poison_tick();
+    _poison_lock_release();
+    if (sw == 1) { poison_sweep(); }
+    return u;
+}
+
+# Fill `n` bytes at `p` with the current poison fill (the core's 8-byte-store fill — a byte
+# loop here would reintroduce the 369x cost v6.5.28 removed, in the mode that is already slow).
+fn _fl_poison_fill(p, n): i64 {
+    return _poison_set(p, n, poison_fill());
+}
+
+# THE QUARANTINE MARK (6.7.22). fl_free filled a freed class block and fl_alloc refilled it without
+# looking, so a write through a stale pointer was never reported. The block cannot simply be
+# compared with the current fill: it may have been freed with poison mode off, or under another
+# fill byte. So the free records what it left, in the class word at blk+8:
+#     bits 0..7 the class · 8..15 blk -> the freed pointer · 16..31 its request (a plain block's
+#     capacity) · 32..39 a check byte over the others · 40..47 the fill its capacity was set to,
+#     0 = not filled · 48..55 _FL_ST_QUAR
+# The top byte stays 0, as in every plain block's word. fl_alloc's pop checks the block against the
+# recorded fill and restores the class. The check byte is there because the word is itself within
+# reach of a write after the free (it is the eight bytes below a plain block's pointer): without it
+# a changed class, offset or request was silent, and a zeroed fill read as "not filled".
+# ⛔ A marked word is past 8, so it must be decoded BEFORE any `cls > 8` test reads it as a large
+# block's total: the first block of an arena chunk is page-aligned and would be unmapped.
+# CHANGELOG [6.7.22]
+const _FL_ST_QUAR = 0x51;
+
+# The class word of a class block freed as `blk + off`, its capacity filled with `fill`.
+fn _fl_quar_word(cls, off, req, fill): i64 {
+    var w = cls | (off << 8) | (req << 16) | (fill << 40) | (_FL_ST_QUAR << 48);
+    return w | (_fl_quar_sum(w) << 32);
+}
+
+# The check byte of the mark `w`. The weights are odd, so no change to one byte leaves it the same.
+fn _fl_quar_sum(w): i64 {
+    var t = (w & 0xFF) + ((w >> 8) & 0xFF) * 3 + ((w >> 16) & 0xFF) * 5;
+    t = t + ((w >> 24) & 0xFF) * 7 + ((w >> 40) & 0xFF) * 9;
+    return t & 0xFF;
+}
+
+# 1 when the class word `w` says its block is freed already; reports the double free.
+fn _fl_freed_twice(w, ptr, req): i64 {
+    if ((w >> 48) != _FL_ST_QUAR) { return 0; }
+    _fl_poison_viol = _fl_poison_viol + 1;
+    _poison_report(3, 5, ptr, req, 0);
+    return 1;
+}
+
+# A block fl_alloc popped whose class word `w` is not its list's class: give it back its class `cls`
+# and, in poison mode, report what was written to it since its free — its bytes against the fill
+# that free recorded ([after-free]), or the word itself ([header]).
+fn _fl_quar_check(blk, w, cls): i64 {
+    store64(blk + 8, cls);
+    if (_fl_poison == 0) { return 0; }
+    var whole = 0;
+    if ((w >> 48) == _FL_ST_QUAR && (w & 0xFF) == cls) {
+        if (((w >> 32) & 0xFF) == _fl_quar_sum(w)) { whole = 1; }
+    }
+    if (whole == 0) {
+        _fl_poison_viol = _fl_poison_viol + 1;
+        return _poison_report(3, 4, blk + _FL_PHDR + _POISON_RZ, 0, 8);
+    }
+    var fill = (w >> 40) & 0xFF;
+    if (fill == 0) { return 0; }
+    var bad = _poison_count_bad(blk + 16, _fl_capacity(blk), fill);
+    if (bad == 0) { return 0; }
+    _fl_poison_viol = _fl_poison_viol + 1;
+    return _poison_report(3, 3, blk + ((w >> 8) & 0xFF), (w >> 16) & 0xFFFF, bad);
+}
+
+# Free a block whose header decoded as POISONED (the byte below `ptr` is nonzero). It must
+# be on the fl live list — a header that is not (a double free, a plain block whose header an
+# underwrite smashed) is reported and NOT recycled: pushing it would corrupt the free list.
+# A block a first free already quarantined is reported as the double free it is: `(0 bytes)`, that
+# free having filled the block's own record of the request. ⛔ Its mark is read before
+# _poison_fl_owns, which takes a marked word for a large block's total and would then follow links
+# that are fill.
+fn _fl_free_poisoned(ptr): i64 {
+    # A poisoned block's pointer is blk + 72, always 8 past a multiple of 16; a plain one's is
+    # blk + 16, a multiple of 16. One that is not the first kind is a plain block whose byte below
+    # the pointer was smashed (or no block): say so before reading at ptr - 64, which for the first
+    # block of an arena chunk is off the mapping and faulted. CHANGELOG [6.7.22]
+    if ((ptr & 15) != 8) {
+        _fl_poison_viol = _fl_poison_viol + 1;
+        _poison_report(3, 4, ptr, 0, 8);
+        return 0;
+    }
+    var blk = ptr - _FL_PHDR - _POISON_RZ;
+    if (_fl_freed_twice(load64(blk + 8), ptr, 0) == 1) { return 0; }
+    _poison_lock_acquire();
+    var ok = _poison_fl_owns(blk);
+    if (ok == 1) { _poison_fl_unlink(blk); }
+    _poison_lock_release();
+    if (ok == 0) {
+        _fl_poison_viol = _fl_poison_viol + 1;
+        _poison_report(3, 4, ptr, 0, 8);
+        return 0;
+    }
+    if (_poison_fl_check(blk) > 0) { _fl_poison_viol = _fl_poison_viol + 1; }
+    var cls = load64(blk + 8);
+    if (cls > 8) {
+        # Mapped at its exact size (fl_alloc): _fl_unmap's rounded length would take a neighbour's
+        # pages with it. CHANGELOG [6.7.22]
+        var u = syscall(SYS_MUNMAP, blk, cls);
+        if (u < 0) { return u; }
+        return 0;
+    }
+    var req = load64(blk + 32) & 0xFFFFFFFFFFFF;
+    var fill = 0;                          # mode off by now: marked as freed, not filled
+    if (_fl_poison == 1) {
+        fill = poison_fill();
+        _poison_set(blk + 16, _fl_capacity(blk), fill);
+    }
+    store64(blk + 8, _fl_quar_word(cls, _FL_PHDR + _POISON_RZ, req, fill));
+    if (_threads_active != 0) { _fl_lock_acquire(); }
+    store64(blk, load64(&_fl_heads + cls * 8));
+    store64(&_fl_heads + cls * 8, blk);
+    if (_threads_active != 0) { _fl_lock_release(); }
+    return 0;
+}
+
+# 1 when a block fl_alloc just popped off a class list is still LIVE on the fl live list: freed
+# twice as a plain block (the plain free path checks nothing), so the class list links it to
+# itself and hands it out a second time. The meta word decodes as an fl block's (a nonzero fill,
+# kind 3, a request within the capacity — a quarantined block's fill word fails the last test)
+# and _poison_fl_listed confirms it by walking the list, never trusting the block's own links,
+# which on a plain block are user bytes. Reading blk+32 is safe: poison mode classifies
+# `size + _FL_POVH`, so every block it pops is class 3 or larger. CHANGELOG [6.7.19]
+fn _fl_popped_live(blk): i64 {
+    var meta = load64(blk + 32);
+    if ((meta >> 56) == 0) { return 0; }
+    if (((meta >> 48) & 15) != 3) { return 0; }
+    if ((meta & 0xFFFFFFFFFFFF) > _fl_capacity(blk)) { return 0; }
+    return _poison_fl_listed(blk);
+}
+
+# The class list handed back a block that is still live: report the double free and pop again.
+# The live block is left alone — the pop has already moved the head past it. Handing it out
+# would refill a block in use and link it on the fl list a second time, a cycle poison_sweep()
+# followed for ever. CHANGELOG [6.7.19]
+# The pop again is the same caller's one request, so fl_fail_after's count gives back the step
+# the re-entry takes (a served call is never refused for its own retry). CHANGELOG [6.7.21]
+fn _fl_refuse_live(blk, size): i64 {
+    _fl_poison_viol = _fl_poison_viol + 1;
+    _poison_report(3, 5, blk + _FL_PHDR + _POISON_RZ, load64(blk + 32) & 0xFFFFFFFFFFFF, 0);
+    if (_fl_fail_on != 0) { _fl_fail_n = _fl_fail_n - 1; }
+    return fl_alloc(size);
+}
+
+# ── Failure injection (6.7.21) — a TEST hook, not synchronised ──
+# fl_alloc could not be made to fail in a test: the only fail-after counter was test_allocator's
+# (lib/alloc.cyr), reached through alloc_via and never by fl_alloc, so an out-of-memory path a
+# consumer fixed over fl_alloc had no row. fl_fail_after(n) has test_allocator_fail_after's
+# semantics: n calls are served, then EVERY call is refused (0, as a refused mapping answers)
+# until fl_fail_after(-1). Each call to it restarts the count. A size <= 0 is refused before the
+# hook and is not counted. The class path, the large path and fl_calloc all honour it.
+# ⚠ Single-threaded tests only: the counter is a plain global (as lib/hashmap.cyr's
+# _map_rebuilds is), so threads allocating under it race on the count. The three words are
+# zero-initialised, never set by an initializer, so the hook reads OFF for an fl_alloc that runs
+# before any initializer does (a top-level `var x = fl_alloc(..)` above this include); off, it
+# costs fl_alloc one load and one branch. CHANGELOG [6.7.21]
+var _fl_fail_on = 0;
+var _fl_fail_after = 0;
+var _fl_fail_n = 0;
+
+# Make fl_alloc (and fl_calloc) refuse after `n` more served calls: the next n are served, every
+# one after them returns 0. -1 (any negative n) switches the hook off. Restarts the count. For
+# single-threaded tests. Returns 0.
+fn fl_fail_after(n): i64 {
+    _fl_fail_n = 0;
+    if (n < 0) {
+        _fl_fail_on = 0;
+        _fl_fail_after = 0;
+        return 0;
+    }
+    _fl_fail_after = n;
+    _fl_fail_on = 1;
+    return 0;
+}
+
+# Count one fl_alloc call against fl_fail_after; 1 when that call is refused.
+fn _fl_fail_now(): i64 {
+    _fl_fail_n = _fl_fail_n + 1;
+    if (_fl_fail_n > _fl_fail_after) { return 1; }
+    return 0;
+}
+
+# Allocate size bytes. Returns a pointer to usable memory, or 0 when size <= 0, the mapping
+# is refused (6.6.7) or the fl_fail_after test hook refuses the call (6.7.21). Thread-safe
+# (v6.5.19).
+#
+# ⚠ THE `if (_threads_active != 0)` AROUND EACH LOCK CALL IS DELIBERATE and is not
+# duplicated inside the helpers. The helpers are real out-of-line calls (cyrius does
+# not inline), so putting the gate inside them makes the single-threaded path pay
+# four calls per alloc/free pair for four loads — measured, that is the difference
+# between +6 ns and +24 ns on a 25 ns operation.
+#
+# ⛔ THE GATE IS THEREFORE A PER-SITE INVARIANT, NOT AN OPTIMISATION YOU CAN SKIP.
+# This comment used to end "forgetting the gate at a new call site is only slower,
+# never wrong", and that is FALSE — measured, not reasoned. Drop the gate from ONE
+# ACQUIRE and leave its releases gated, and with `_threads_active == 0` the lock is
+# taken and never given back: the very next `fl_alloc` spins forever on the CAS. A
+# program with no threads in it at all, hanging on its second allocation, in the file
+# whose subject is a lock. Verified by execution 2026-08-11 (exit 124 under an 8 s
+# timeout, "first alloc ok" printed and nothing after it).
+#
+# So: acquire and release must be gated IDENTICALLY at every site, and
+# tests/gates/memory/freelist_thread_safe.sh axis E enforces exactly that — it
+# requires every `_fl_lock_acquire()` / `_fl_lock_release()` call in this file to
+# carry the `if (_threads_active != 0)` wrapper, with no exceptions and no bare
+# calls. Forgetting the LOCK is the bug this closes; forgetting the GATE is a
+# deadlock.
+fn fl_alloc(size): i64 {
+    # 6.6.7: a size <= 0 is refused, as alloc() refuses it. It used to land in class 0 and
+    # hand back a 16-byte block for a negative request.
+    if (size <= 0) { return 0; }
+    # fl_fail_after's test hook: one load and a branch while it is off. CHANGELOG [6.7.21]
+    if (_fl_fail_on != 0) {
+        if (_fl_fail_now() == 1) { return 0; }
+    }
+    # v6.5.29 — in poison mode classify `size + _FL_POVH` so the block has room for the list
+    # links, the meta word and both redzones. The class table has zero slack, so without this
+    # bump a request that exactly fills its class has nowhere to put a guard band. Fuzz-only.
+    var csize = size;
+    if (_fl_poison == 1) {
+        csize = size + _FL_POVH;
+        if (csize < 0) { return 0; }       # past 2^63: it read as class 0. CHANGELOG [6.7.22]
+    }
+    var cls = _fl_class(csize);
+    if (cls < 0) {
+        # Large allocation: a kept mapping of its length, else a fresh one. Only the cache's
+        # pop takes the lock (inside _fl_big_take); the mmap touches no shared state.
+        var total = csize + 16;
+        var kept = _fl_big_take(total);
+        if (kept != 0) { return kept + 16; }
+        # A poisoned block is mapped at its exact size: nothing of it enters the cache, and up to
+        # 28 KB of rounding would be silent slack where a far overrun used to fault.
+        var mlen = total;
+        if (_fl_poison == 0) { mlen = _fl_map_len(total); }
+        var blk = _fl_mmap(mlen);
+        # -errno on Linux/Darwin, 0 on agnos/PE — hence `<= 0`, before any store.
+        if (blk <= 0) { return 0; }
+        store64(blk, 0);
+        store64(blk + 8, total);
+        if (_fl_poison == 1) {
+            _fl_poison_fill(blk + 16, total - 16);
+            return _fl_redzone_arm(blk, size);
+        }
+        return blk + 16;
+    }
+    if (_threads_active != 0) { _fl_lock_acquire(); }
+    _fl_init_locked();
+    # R2 — the pop the filing quotes. The load / read-next / store must be one
+    # indivisible unit or the same block is handed to two callers.
+    var head = load64(&_fl_heads + cls * 8);
+    if (head != 0) {
+        store64(&_fl_heads + cls * 8, load64(head));
+        store64(head, 0);
+        if (_threads_active != 0) { _fl_lock_release(); }
+        # Any class word but this list's own class: the block was quarantined, or the word was
+        # written after the free (0..8, or a set top bit, included). The class comes back whatever
+        # the mode is now. CHANGELOG [6.7.22]
+        var w = load64(head + 8);
+        if (w != cls) { _fl_quar_check(head, w, cls); }
+        # Poison AFTER the lock is dropped — the block is exclusively ours by now, and
+        # filling inside the critical section would lengthen it for a fuzz-only mode.
+        if (_fl_poison == 1) {
+            if (_fl_popped_live(head) == 1) { return _fl_refuse_live(head, size); }
+            _fl_poison_fill(head + 16, _fl_capacity(head));
+            return _fl_redzone_arm(head, size);
+        }
+        return head + 16;
+    }
+    # No free block — allocate from arena (R4 + R5, both inside the lock).
+    # ⚠ `_fl_block_size` is resolved HERE, not before the lock. Hoisting it above the
+    # acquire looks tidier and costs a real out-of-line call with nine compares on
+    # EVERY allocation, including the free-list hit that never needs it — measured
+    # +11 ns on a 31 ns operation, three quarters of which was this hoist and not the
+    # lock at all.
+    var bsize = _fl_block_size(cls);
+    var blk = _fl_arena_alloc(bsize);
+    if (_threads_active != 0) { _fl_lock_release(); }
+    if (blk == 0) { return 0; }      # refill refused — nothing was taken
+    # The block is exclusively ours once the bump pointer has advanced, so its
+    # header is written outside the lock — shorter critical section, same result.
+    store64(blk, 0);
+    store64(blk + 8, cls);
+    if (_fl_poison == 1) {
+        _fl_poison_fill(blk + 16, _fl_capacity(blk));
+        return _fl_redzone_arm(blk, size);
+    }
+    return blk + 16;
+}
+
+# Release the mapping of a large plain block whose total word is `cls` (_fl_map_len gives the mapped
+# length back from it): 0, or the kernel's -errno when it REFUSED — the mapping
+# is then still there (leaked), and the caller is told rather than handed a silent 0.
+# ⛔ Until 6.6.20 both large-block frees ran `syscall(SYS_MUNMAP, blk, cls); return 0;`, so a
+# refused munmap — on Windows EVERY one, munmap having no PE route before 6.6.20 (-38), which
+# leaked the whole mapping of every block over 4 KiB, sigil's argon2 arenas included — read as
+# a successful free. CHANGELOG [6.6.20]
+fn _fl_unmap(blk, cls): i64 {
+    var r = syscall(SYS_MUNMAP, blk, _fl_map_len(cls));
+    if (r < 0) { return r; }
+    return 0;
+}
+
+# Free a pointer returned by fl_alloc. Thread-safe (v6.5.19). A large (> 4096) block's mapping is
+# kept for a later fl_alloc or released (the large-block cache, above). Returns 0, or a negative
+# errno when a mapping could not be released (`_fl_unmap`).
+fn fl_free(ptr): i64 {
+    if (ptr == 0) { return 0; }
+    # 6.6.18 — the layout is decoded FROM THE BLOCK (see the poison-mode header above): a
+    # nonzero byte below `ptr` is a poisoned block's leading redzone. That path checks both
+    # redzones, unlinks the block from the live list and quarantines it. With poison off this
+    # is the one extra branch the plain path pays — it replaced the `_fl_poison` test here.
+    if (load8(ptr - 1) != 0) { return _fl_free_poisoned(ptr); }
+    var blk = ptr - 16;
+    var cls = load64(blk + 8);
+    if (cls > 8) {
+        # First of all a plain block already freed in poison mode: its word is the quarantine mark.
+        if (_fl_freed_twice(cls, ptr, (cls >> 16) & 0xFFFF) == 1) { return 0; }
+        # Large allocation. A large block is a mapping of its own, so its header is
+        # page-aligned; one that is not was never a large block (a header an underwrite
+        # smashed) and munmap'ing `cls` bytes from it would unmap a neighbour.
+        if ((blk & 4095) != 0) {
+            # A poisoned block whose last leading-redzone byte was ZEROED (`p[-1] = 0`, the
+            # off-by-one NUL) decodes as plain and lands here; if `ptr - 72` is a listed block it
+            # is that block — [leading] damage, freed. CHANGELOG [6.6.20]
+            if (_poison_fl_listed(ptr - _FL_PHDR - _POISON_RZ) == 1) { return _fl_free_poisoned(ptr); }
+            _fl_poison_viol = _fl_poison_viol + 1;
+            _poison_report(3, 4, ptr, 0, 8);
+            return 0;
+        }
+        # Freed already, its mapping still in the cache: a second push would hand one block to
+        # two owners. Reported, as it faulted when every large free unmapped. CHANGELOG [6.7.22]
+        if ((cls >> 48) == _FL_ST_KEPT) {
+            _fl_poison_viol = _fl_poison_viol + 1;
+            _poison_report(3, 5, ptr, (cls & 0xFFFFFFFFFFFF) - 16, 0);
+            return 0;
+        }
+        return _fl_big_give(blk, cls);
+    }
+    # QUARANTINE (v6.5.29) — poison the whole capacity before the block re-enters the free
+    # list, so a use-after-free reads the pattern rather than its own stale contents. Only the
+    # RECYCLED path needs this: in poison mode the large path above munmaps, so a UAF faults.
+    # Done before the lock is taken — the block is not reachable by anyone until it is pushed.
+    if (_fl_poison == 1) {
+        var fill = poison_fill();
+        var cap = _fl_capacity(blk);
+        _poison_set(blk + 16, cap, fill);
+        store64(blk + 8, _fl_quar_word(cls, 16, cap, fill));
+    }
+    # R3 — the push. Unlocked, this loses pushes outright, and once R2 has issued
+    # one block twice it links `blk->next = blk` and the list eats itself.
+    if (_threads_active != 0) { _fl_lock_acquire(); }
+    store64(blk, load64(&_fl_heads + cls * 8));
+    store64(&_fl_heads + cls * 8, blk);
+    if (_threads_active != 0) { _fl_lock_release(); }
+    return 0;
+}
+
+# Allocate and zero-fill
+fn fl_calloc(size): i64 {
+    # ⛔ v6.5.28 — THIS WAS A BYTE LOOP OVER THE WHOLE ALLOCATION, unconditionally.
+    # Measured on an 8,294,400-byte buffer (one 1080p RGBA8 frame): `fl_alloc` 29.633 us,
+    # `fl_calloc` 10.946 ms — **369x slower than the allocation it follows**, spent re-zeroing
+    # memory the kernel had already prepared. Two independent problems that compounded:
+    #
+    #   1. On a FRESH `_fl_mmap` mapping the loop is entirely unnecessary: an anonymous mapping
+    #      is kernel-zeroed by definition. Only a recycled block can hold old bytes — a size
+    #      class's, or (6.7.22) a large one from the cache, which says so in blk+0.
+    #   2. Even where zeroing IS owed, one byte per iteration is the slowest possible way.
+    #
+    # ⚠ No `memset` here on purpose. It lives in `lib/string.cyr`, which this module does not
+    # include — freelist depends on `syscalls` + `mmap` + `atomic` + `poison` (and through
+    # poison, `alloc`), never on the string library, and an allocator reaching into it to zero
+    # memory is a dependency edge worth not adding. The 8-byte loop gets the same
+    # order-of-magnitude win self-contained. CHANGELOG [6.6.18]
+    var cls = _fl_class(size);
+    var ptr = fl_alloc(size);
+    if (ptr == 0) { return 0; }
+    # ⚠ v6.5.28 — the `cls < 0` skip is valid ONLY because a fresh mapping is kernel-zeroed.
+    # POISON MODE INVALIDATES THAT PRECONDITION: fl_alloc has just filled the block with 0xA5,
+    # so skipping here would hand back poison as if it were zeroed memory — turning a
+    # debugging aid into a correctness bug in the exact mode meant to FIND correctness bugs.
+    # So does the large-block cache: blk+0 is 1 in a block it handed back. CHANGELOG [6.7.22]
+    if (cls < 0 && _fl_poison == 0) {
+        if (load64(ptr - 16) == 0) { return ptr; }    # fresh mmap: already zero, nothing owed
+    }
+    var n8 = (size / 8) * 8;
+    var i = 0;
+    while (i < n8) {
+        store64(ptr + i, 0);
+        i = i + 8;
+    }
+    while (i < size) {
+        store8(ptr + i, 0);
+        i = i + 1;
+    }
+    return ptr;
+}
+
+# ================================================================
+# Accounting (6.7.21) — what a soak test reads instead of private names
+# ================================================================
+# A soak that refuses one fl_alloc per cycle (fl_fail_after) checks that the refusal left every
+# owner as it was and that the retry succeeded; to do it without reading _fl_heads, _fl_capacity
+# or _poison_fl_n (private names a release may rename, which fails its build) it needs a block's
+# capacity, a class list's length and the live-list length. CHANGELOG [6.7.21]
+
+# The bytes the caller may use at `ptr`, a pointer fl_alloc / fl_calloc returned that is still
+# live: its class's capacity (16, 32, 64 ... 4096 — at least the request), or the request on the
+# large (> 4096) path. A block allocated in poison mode answers its request, the rest of the
+# block being redzone. 0 for ptr 0.
+fn fl_capacity(ptr): i64 {
+    if (ptr == 0) { return 0; }
+    # The layout is decoded from the block, as fl_free decodes it: a nonzero byte below `ptr` is a
+    # poisoned block's leading redzone, and its meta word records the request.
+    if (load8(ptr - 1) != 0) {
+        return load64(ptr - _POISON_RZ - _FL_PHDR + 32) & 0xFFFFFFFFFFFF;
+    }
+    return _fl_capacity(ptr - 16);
+}
+
+# How many free blocks wait on the class list a fl_alloc(size) would pop from now: the class of
+# `size`, or of `size` plus the poison overhead while poison mode is on. -1 when `size` has no
+# class list (<= 0, or past 4096: a freed large block is in no size class); -2 when
+# the list does not end (a block freed twice with poison mode off links to itself). The walk
+# holds the freelist lock.
+fn fl_class_free_count(size): i64 {
+    if (size <= 0) { return 0 - 1; }
+    var csize = size;
+    if (_fl_poison == 1) { csize = size + _FL_POVH; }
+    if (csize < 0) { return 0 - 1; }       # the overhead carried it past 2^63: no class
+    var cls = _fl_class(csize);
+    if (cls < 0) { return 0 - 1; }
+    if (_threads_active != 0) { _fl_lock_acquire(); }
+    var n = _fl_list_len(load64(&_fl_heads + cls * 8));
+    if (_threads_active != 0) { _fl_lock_release(); }
+    return n;
+}
+
+# The length of the free list starting at `head`, or -2 when it loops back on itself (Floyd's two
+# walkers: the fast one meets the slow one only inside a cycle). Caller holds _fl_lock.
+fn _fl_list_len(head): i64 {
+    var n = 0;
+    var slow = head;
+    var fast = head;
+    while (fast != 0) {
+        fast = load64(fast);
+        n = n + 1;
+        if (fast != 0) {
+            fast = load64(fast);
+            n = n + 1;
+            slow = load64(slow);
+            if (fast == slow) {
+                if (fast != 0) { return 0 - 2; }
+            }
+        }
+    }
+    return n;
+}
+
+# How many blocks allocated in poison mode are live (fl_alloc'd and still unfreed): the fl live
+# list poison_sweep() walks. A block allocated with poison mode off is never tracked, so without
+# poison mode this is 0.
+fn fl_live_count(): i64 {
+    _poison_lock_acquire();
+    var n = _poison_fl_n;
+    _poison_lock_release();
+    return n;
+}
+
+# ================================================================
+# fl_allocator (6.7.21) — this allocator behind lib/alloc.cyr's vtable
+# ================================================================
+# Every `_a` API (vec_new_a, map_new_a, str_*_a ...) and every alloc_push scope takes an
+# Allocator; none of the built-in ones gave a block back, so a container could not return what it
+# outgrew. fl_allocator() is the freeing one: alloc is fl_alloc, free_via is fl_free, realloc_via
+# is fl_alloc + copy + fl_free of the old block (the old block is kept, untouched, when the new
+# one is refused), and reset_via is a no-op — fl blocks are released one at a time, never all
+# at once. It has no state, so its vtable lives in static storage, never on the bump heap that
+# alloc_reset() scrubs (default_alloc()'s rule, v6.5.7). fl_fail_after refuses its blocks too.
+# CHANGELOG [6.7.21]
+var _fl_allocator_storage: i64[5];
+
+fn _fl_va_alloc(state, size): i64 { return fl_alloc(size); }
+
+fn _fl_va_realloc(state, old_ptr, old_size, new_size): i64 {
+    var np = fl_alloc(new_size);
+    if (np == 0) { return 0; }
+    _alloc_copy_min(np, old_ptr, old_size, new_size);
+    fl_free(old_ptr);
+    return np;
+}
+
+fn _fl_va_free(state, ptr): i64 { return fl_free(ptr); }
+
+fn _fl_va_reset(state): i64 { return 0; }
+
+# The Allocator over fl_alloc / fl_free: free_via releases a block, realloc_via moves a block and
+# frees the old one, reset_via does nothing. Every call returns the same static Allocator, which
+# alloc_reset() cannot touch. Never 0.
+fn fl_allocator(): i64 {
+    # The five words are rewritten on every call with the same values, so a call racing another
+    # thread's call (or its use of the vtable) stores what is already there: no publish order to
+    # get wrong, and no lazy flag.
+    var s = &_fl_allocator_storage;
+    store64(s, &_fl_va_alloc);
+    store64(s + 8, &_fl_va_realloc);
+    store64(s + 16, &_fl_va_free);
+    store64(s + 24, &_fl_va_reset);
+    store64(s + 32, 0);
+    return s;
+}

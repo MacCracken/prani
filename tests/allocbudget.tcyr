@@ -46,33 +46,20 @@ include "lib/naad.cyr"
 include "lib/svara.cyr"
 include "src/real.cyr"
 include "src/error.cyr"
-include "src/f64/error.cyr"
 include "src/logging.cyr"
 include "src/rng.cyr"
-include "src/f64/rng.cyr"
 include "src/dsp.cyr"
-include "src/f64/dsp.cyr"
 include "src/vocalization.cyr"
 include "src/spatial.cyr"
-include "src/f64/spatial.cyr"
 include "src/emotion.cyr"
-include "src/f64/emotion.cyr"
 include "src/fatigue.cyr"
-include "src/f64/fatigue.cyr"
 include "src/sequence.cyr"
-include "src/f64/sequence.cyr"
 include "src/species.cyr"
-include "src/f64/species.cyr"
 include "src/bridge.cyr"
-include "src/f64/bridge.cyr"
 include "src/tract.cyr"
-include "src/f64/tract.cyr"
 include "src/voice.cyr"
-include "src/f64/voice.cyr"
 include "src/preset.cyr"
-include "src/f64/preset.cyr"
 include "src/stream.cyr"
-include "src/f64/stream.cyr"
 include "src/ffi.cyr"
 include "tests/realt.cyr"
 
@@ -161,34 +148,25 @@ test_group("budget: stream_fill_buffer, the audio-callback path");
 var ab_st = stream_new(crvoice_new(PRANI_SP_WOLF), PRANI_VOC_HOWL, PRANI_INTENT_IDLE, AB_SR, PR_ONE);
 var ab_buf = vec_new();
 prani_vec_push_zeros(ab_buf, 512);
-stream_fill_buffer(ab_st, ab_buf);          # warm (2.2.1: stream_new builds the tract)
 ab_m0 = alloc_used();
 ab_i = 0;
-while (ab_i < 10) { stream_fill_buffer(ab_st, ab_buf); ab_i = ab_i + 1; }
-var ab_fill = (alloc_used() - ab_m0) / 10;
-# 8,800 B at 2.0.6 -> 512 at 2.0.10 -> 488 at 2.1.1 -> 560 since svara 3.13.0. The
-# residual is ONE svara_glottal_new per block inside crtract_synthesize_laryngeal.
-# Since 2.2.1 a block is the stream's own 20 ms (882 samples here), so a 512-sample
-# fill renders one block or none, and the average falls below the bar.
-# Closing it means caching the glottal source, which carries its phase across
-# blocks and CHANGES THE AUDIO -- a behaviour decision, not a perf one. See roadmap
-# 2.0.9. The bar is that one source, measured here: prani's own share is 0 B, so
-# any byte prani adds fails, while svara resizing its source moves the bar.
+while (ab_i < 11) { stream_fill_buffer(ab_st, ab_buf); ab_i = ab_i + 1; }
+var ab_fill = alloc_used() - ab_m0;
+# Per fill: 8,800 B at 2.0.6 -> 512 at 2.0.10 -> 488 at 2.1.1 -> 560 with svara 3.13.0,
+# all of it one svara_glottal_new per block from 2.0.10 on. 2.4.0 keeps one source per
+# tract and restarts it, with the same samples, so the budget is 0, from the first fill
+# on: through 2.2.0 that one built the tract (10,504 B), inside a host's callback.
+assert_eq(ab_fill, 0, "stream_fill_buffer: 0 B over the first 11 fills");
+assert_eq(stream_samples_rendered(ab_st), 5632, "control: the fills actually rendered audio");
+# The other apparatus with a glottal source: a crow's stream, on the syringeal path.
+var ab_cr = stream_new(crvoice_new(PRANI_SP_CROW), PRANI_VOC_SCREECH, PRANI_INTENT_IDLE, AB_SR, PR_ONE);
+assert_eq(prani_is_err(ab_cr), 0, "control: the crow streams");
 ab_m0 = alloc_used();
-var ab_gs = svara_glottal_new(f64_from(400), pr_to64(AB_SR));
-var ab_glottal = alloc_used() - ab_m0;
-assert_eq(svara_is_err(ab_gs), 0, "control: the reference svara_glottal_new built a source");
-assert_gt(ab_glottal, 0, "control: and it allocated, so the bar below is not 0");
-assert_lte(ab_fill, ab_glottal, "stream_fill_buffer: <= one svara_glottal_new per call (was 8,800 B at 2.0.6)");
-assert_eq(stream_samples_rendered(ab_st) > 512, 1, "control: the fills actually rendered audio");
-# The FIRST fill is a callback too. Through 2.2.0 it built the tract (10,504 B at
-# 2.2.0); 2.2.1 builds the tract and sizes the block in stream_new, so the first
-# fill costs what every later one does.
-var ab_st1 = stream_new(crvoice_new(PRANI_SP_WOLF), PRANI_VOC_HOWL, PRANI_INTENT_IDLE, AB_SR, PR_ONE);
-ab_m0 = alloc_used();
-var ab_n1 = stream_fill_buffer(ab_st1, ab_buf);
-assert_lte(alloc_used() - ab_m0, ab_glottal, "the first fill: <= one svara_glottal_new as well");
-assert_eq(ab_n1, 512, "control: the first fill rendered a full buffer");
+ab_i = 0;
+while (ab_i < 11) { stream_fill_buffer(ab_cr, ab_buf); ab_i = ab_i + 1; }
+assert_eq(alloc_used() - ab_m0, 0, "a syringeal stream: 0 B as well");
+assert_neq(CreatureTract_glottal(SynthStream_tract(ab_cr)), 0, "control: and it renders through a glottal source");
+assert_eq(stream_samples_rendered(ab_cr), 5632, "control: the fills rendered");
 
 # ================================================================
 # BATCH SYNTHESIS -- allocation here scales with the audio produced, which is
@@ -243,9 +221,9 @@ assert_eq(ab_sv, 100, "control: and it answered every call");
 
 # A howl's formant transition allocated a FormantBlend, two 3-slot vecs and an
 # unchecked svara target on every 20 ms block. Measured over 1 s at 44.1 kHz:
-# 1,117,600 B at 2.1.2, 1,095,752 here. The howl and the growl run the same
-# block loop, the growl without a transition, so their costs now differ by the
-# one-off contour and its storage, not by a per-block term.
+# 1,117,600 B at 2.1.2, 1,095,760 at 2.3.3, 363,144 since 2.4.0. The howl and the growl
+# run the same block loop, the growl without a transition, so their costs now differ by
+# the one-off contour and its storage, not by a per-block term.
 var ab_hw = crvoice_new(PRANI_SP_WOLF);
 var ab_gw = crvoice_new(PRANI_SP_WOLF);
 crvoice_vocalize(ab_hw, PRANI_VOC_HOWL, AB_SR, PR_ONE);
@@ -256,7 +234,7 @@ var ab_howl = alloc_used() - ab_m0;
 ab_m0 = alloc_used();
 var ab_growl_out = crvoice_vocalize(ab_gw, PRANI_VOC_GROWL, AB_SR, PR_ONE);
 var ab_growl = alloc_used() - ab_m0;
-assert_lte(ab_howl - ab_growl, 2048, "a 1 s howl costs at most 2 KB more than a growl (22,416 more at 2.1.2; 776 now)");
+assert_lte(ab_howl - ab_growl, 2048, "a 1 s howl costs at most 2 KB more than a growl (22,416 more at 2.1.2; 440 now)");
 assert_eq(vec_len(ab_howl_out), 44100, "control: the howl rendered a second");
 assert_eq(vec_len(ab_growl_out), 44100, "control: and so did the growl");
 
@@ -306,5 +284,75 @@ assert_eq(alloc_used() - ab_m0, 0, "bridge_perturbation_from_urgency_into: 0 B/c
 assert_eq(ab_pok, 1, "control: each call returned the caller's struct");
 assert_eq(PrPerturbation_jitter_scale(ab_po), pr_of64(0x3FFC000000000000), "control: jitter 1 + 0.5 x 1.5 = 1.75");
 
+# ================================================================
+# 2.4.0: a buffer whose length is known takes its room once. The stdlib had no way to
+# create a vec at its final size until cyrius 6.7.21, so each of these grew by doubling
+# and kept every size it had passed through: a 1 s howl retained 1,095,760 B at 2.3.3 to
+# return 352,800. The yardstick is what one vec of that length costs, measured here.
+# ================================================================
+test_group("budget: 2.4.0's buffers take their room once");
+
+# ab_vec(n) -- the bytes one vec with room for n samples costs.
+fn ab_vec(n) {
+    var m = alloc_used();
+    var v = prani_vec_with_capacity(n);
+    if (prani_is_err(v) == 1) { return 0; }   # no budget is 0, so this fails the caller
+    return alloc_used() - m;
+}
+# ab_render(sp, voc) -- what a second of audio costs past the buffer it returns.
+fn ab_render(sp, voc) {
+    var v = crvoice_new(sp);
+    var m = alloc_used();
+    var out = crvoice_vocalize(v, voc, AB_SR, PR_ONE);
+    var used = alloc_used() - m;
+    assert_eq(vec_len(out), 44100, "control: it rendered a second");
+    return used - ab_vec(44100);
+}
+# The rest is the tract, svara's filters and the 20 ms block: 10,320 B for the howl.
+# Growing by doubling costs 732,616 more.
+assert_lte(ab_render(PRANI_SP_WOLF, PRANI_VOC_HOWL), 12288, "a 1 s howl: its samples and at most 12 KB");
+assert_lte(ab_render(PRANI_SP_CROW, PRANI_VOC_SCREECH), 12288, "a 1 s screech");
+assert_lte(ab_render(PRANI_SP_CAT, PRANI_VOC_PURR), 12288, "a 1 s purr");
+assert_lte(ab_render(PRANI_SP_SNAKE, PRANI_VOC_HISS), 12288, "a 1 s hiss");
+assert_lte(ab_render(PRANI_SP_CRICKET, PRANI_VOC_STRIDULATE), 12288, "a 1 s stridulation");
+
+# The stream's block form, and the two spatial effects, are one buffer each.
+var ab_nb = stream_new(crvoice_new(PRANI_SP_WOLF), PRANI_VOC_HOWL, PRANI_INTENT_IDLE, AB_SR, PR_ONE);
+ab_m0 = alloc_used();
+var ab_nb_out = stream_next_block(ab_nb, 512);
+assert_eq(alloc_used() - ab_m0, ab_vec(512), "stream_next_block: its block");
+assert_eq(vec_len(ab_nb_out), 512, "control: a whole one");
+ab_m0 = alloc_used();
+var ab_at = spatial_apply_distance_attenuation(ab_nb_out, pr_from(10), PR_ONE, AB_SR);
+assert_eq(alloc_used() - ab_m0, ab_vec(512), "distance attenuation: its output");
+assert_eq(vec_len(ab_at), 512, "control: of the same length");
+ab_m0 = alloc_used();
+var ab_dp = spatial_apply_doppler_shift(ab_nb_out, pr_from(0 - 30), AB_SR);
+var ab_dp_used = alloc_used() - ab_m0;
+assert_neq(vec_len(ab_dp), 512, "control: the Doppler shift changes the length");
+assert_eq(ab_dp_used, ab_vec(vec_len(ab_dp)), "Doppler shift: its output");
+
+# A bout and a chorus render each call and place it in one buffer.
+var ab_sv8 = pr_from(8000);
+var ab_wv = crvoice_new(PRANI_SP_WOLF);
+ab_m0 = alloc_used();
+var ab_one = crvoice_vocalize_with_intent(ab_wv, PRANI_VOC_HOWL, PRANI_INTENT_IDLE, ab_sv8, AB_D010);
+var ab_call = alloc_used() - ab_m0;
+var ab_bout = sequence_call_bout_new(PRANI_VOC_HOWL, 5, AB_D010, AB_D005, PRANI_INTENT_IDLE);
+ab_m0 = alloc_used();
+var ab_bo = sequence_call_bout_synthesize(ab_bout, ab_wv, ab_sv8);
+var ab_bused = alloc_used() - ab_m0;
+assert_eq(vec_len(ab_bo), 5 * vec_len(ab_one) + 4 * 400, "control: five calls and four gaps");
+assert_eq(ab_bused, 5 * ab_call + ab_vec(vec_len(ab_bo)), "a bout: its calls and its output");
+var ab_pack = vec_new();
+vec_push(ab_pack, ab_wv);
+vec_push(ab_pack, ab_wv);
+ab_m0 = alloc_used();
+var ab_ch = sequence_synthesize_chorus(ab_pack, PRANI_VOC_HOWL, PRANI_INTENT_IDLE, ab_sv8, AB_D010, 0);
+var ab_cused = alloc_used() - ab_m0;
+assert_eq(vec_len(ab_ch), vec_len(ab_one), "control: two voices with no spread mix into one length");
+assert_eq(ab_cused, 2 * ab_call + ab_vec(vec_len(ab_ch)) + sizeof(IntentModifiers) + sizeof(PrRng),
+  "a chorus: its calls, its mix, and the intent and the rng that place them");
+
 var rc = assert_summary();
-syscall(60, rc);
+syscall(SYS_EXIT, rc);

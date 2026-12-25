@@ -41,7 +41,7 @@ Two corrections to the 2.0.3 audit's notes, both pinned as assertions in
 `tests/error.tcyr`. The hazard at a clamp site is **NaN specifically**, not
 non-finiteness in general. And a sample count cannot be checked after the cast: NaN
 lands on 0, a legal count, so the symptom is a silently **empty** buffer; an overflow
-lands on i64::MAX, which a floor check walks past and a render loop aborts on.
+lands on i64::MAX, which a floor check walks past and no buffer can hold.
 
 The `f64_to` rows are cyrius 6.6.8's. Until then all three gave i64::MIN on x86, so a
 negative check caught them by accident. Since 2.0.14 every count derived from a request
@@ -50,13 +50,14 @@ is ranged in f64, **before** the cast: by `prani_sample_count_ok` for a stream's
 `prani_seq_samples_ok` on the multi-call paths.
 
 One buffer has a hard limit of its own. A vec cannot grow past `VEC_CAP_MAX` (2^28
-samples, ~101 minutes at 44.1 kHz): the next push is `vec: capacity overflow` and a
-process exit with no return value to check, so a count that cannot fit is refused before
-the first push. The limit is `lib/vec.cyr`'s constant, not a copy, so it refuses exactly
-what could never have succeeded. It is not a memory estimate. An allocation refused below
+samples, ~101 minutes at 44.1 kHz), so a count that cannot fit is refused before anything
+is rendered. The limit is `lib/vec.cyr`'s constant, not a copy, so it refuses exactly
+what could never have succeeded. It is not a memory estimate: an allocation refused below
 it is reported as `PRANI_ERR_ALLOC` since 2.2.0
-([ADR-0008](../adr/0008-a-refused-allocation-is-reported.md)); past it, the stdlib still
-ends the process, which is why the count is checked first.
+([ADR-0008](../adr/0008-a-refused-allocation-is-reported.md)). Through cyrius 6.7.20 a
+push past the limit ended the process (`vec: capacity overflow`). Since 6.7.21 a checked
+push there is refused like any other, and since 2.4.0 a count reaches the vec once, when
+its room is taken.
 
 ### A pitch the rate cannot represent (2.3.1)
 
@@ -114,7 +115,94 @@ format itself:
   maximum by the f32 build is in range in the f64 build. The deserializers' bounds are
   the decimals rounded to nearest, so each build reads the other's documents.
 
+### A JSON document (2.4.0)
+
+What a document may hold is decided before any range below: for the four hand-written
+decoders by the stdlib's bayan, and for the ten `#derive(Serialize)` types by the code
+cyrius writes for them. A hand-written decoder refuses with its own code
+([ADR-0002](../adr/0002-deserializers-report-parse-failure.md)), a derived one with 0.
+bayan checks the whole text as JSON. A derived decoder reads the first object in it, up to
+its closing brace.
+
+**The derived decoders are the toolchain's**, and prani adds no check of its own to them.
+Read the two tables as what was found, not as everything they do with a document. How it
+was looked for is under the second one.
+
+| In the document | The four hand-written | The ten derived |
+|---|---|---|
+| a string or key with a raw control byte (below 0x20), or bytes that are not UTF-8 | refused since 2.4.0 | refused since 2.4.0 |
+| a key given twice, also when one is spelled with an escape | refused since 2.1.1 | refused since 2.4.0; the last value won, or the plain spelling's |
+| the end before the closing brace | refused | refused since 2.4.0; the members before the cut decoded, and a cut inside a key was read past its end, which could end the process |
+| a key with no quotes, no value, or no colon or two; or any other byte where a key belongs | refused | refused since 2.4.0 |
+| more than 128 levels of arrays and objects | refused | refused since 2.4.0 |
+| a bracket closed by the wrong kind, `[}` | refused | refused since 2.4.0; it was skipped |
+| a comma missing right after a number, `true`, `false` or `null` | refused | refused since 2.4.0; the member after it read as 0 |
+| a comma missing after a space, a string or a bracket | refused | ignored since 2.4.0; the member after it read as 0 |
+| an extra comma, or text outside the braces | refused | ignored |
+| in a member it does not read, a nested object with a key twice, or with no colon | refused | ignored: only its strings, brackets and depth are checked |
+| `-0` in an integer field | refused since 2.4.0; it read as 0 | 0 |
+| a fraction in an integer field (`1.5`) | refused | the integer part, 1 |
+| a number past the largest double (`1e400`) in a member it does not read | refused since 2.4.0 | ignored |
+| an integer outside 64 signed bits in a member it does not read | ignored since 2.4.0; it was refused | ignored |
+| a leading zero (`05`) | refused since 2.1.1 | read as 5 |
+
+`<Type>_from_json(pairs)`, the derived types' second form, takes what `bayan_json_parse`
+returns and answers as the last column says. A document that is refused is a null `pairs`
+there, which gives 0; through 2.3.3 it gave a zero-filled struct. Where the last column
+says what a document did before 2.4.0, that is the string form, `<Type>_from_json_str`. The
+pairs form then gave the members before the one the defect touches (a comma missing right
+after a number, or a cut there, lost that number's member too), a zero-filled struct for a
+repeated key, and every member where a comma was missing after a space, a string or a
+bracket.
+
+⚠ **These answers changed with no error on either side.** The two forms disagreed about
+each of them, and agree since 2.4.0:
+
+| A member a derived decoder reads | Form | 2.3.3 | 2.4.0 |
+|---|---|---|---|
+| ⚠ a number in quotes, `"5"` | pairs | 5 | 0 |
+| ⚠ any other text with digits in it, `"v2x3"` | pairs | its digits, 23 | 0 |
+| ⚠ an array or an object, `[1,2]` or `{"a":7}` | pairs | its digits, 12 and 7 | 0 |
+| a fraction or an exponent, `1.5` or `1e3` | pairs | its digits, 15 and 13 | 1 and 1 |
+| a number with a byte in it that no number has, `+5` or `5x7` (not JSON) | pairs | its digits, 5 and 57 | 0 and 5 |
+| 5, with a tab, line feed or carriage return beside its colon | string | 0 | 5 |
+| 5, after a key that holds an escaped quote, `{"a\"b":1,"state":5}` | string | 0, for most such documents | 5 |
+| 5, after a missing comma that is ignored | string | 0 | 5 |
+
+Through 2.3.3 the pairs form alone read a quoted number, so a writer that counts on it has
+to write the number bare. In 2.3.3 the escaped quote also sent the string form past the end
+of some whole documents, such as `{"q\"":1,"z":"a,b"}`, which could end the process.
+
+How it was looked for: 2.3.3 built on cyrius 6.7.18 and 2.4.0 each read 59,432 documents
+in both forms. Each was one document of one of the ten types with one thing changed:
+whitespace in each place that takes it, each kind of value in each member, a member that is
+not read in each position, keys of each kind, members missing, moved and repeated; and, one
+at a time, a cut at each byte and each byte taken out, or, for three of the types, another
+put in or in its place. That was done in both float formats. In the f64 build each also
+read 320,000 random well-formed documents, with several of these in one document. On 2.4.0
+both forms gave the same answer for every document. A change that needs something not tried
+there is not in the tables.
+
+`tests/hardening.tcyr` holds each "refused" of the first table for every decoder in its
+column, and every row of the second but `+5` for each derived type.
+
+"Since 2.4.0" is since the toolchain 2.4.0 needs: bayan and the derive are cyrius's, and
+2.3.3's bundle built on cyrius 6.7.24 answers the same.
+
 ## Guards
+
+### `src/error.cyr`
+
+| Function | Parameter | Accepted range | Rejects with |
+|---|---|---|---|
+| `prani_vec_with_capacity` (2.4.0) | `n` | [0, VEC_CAP_MAX] — n == 0 is VALID: an empty vec that takes its room at the first push | `PRANI_ERR_INVALID_VOCALIZATION` |
+| `prani_vec_reserve` (2.4.0) | `n` | [0, VEC_CAP_MAX], with len + n within the same limit — n == 0 is VALID and changes nothing; a refused count leaves the vec unchanged | `PRANI_ERR_INVALID_VOCALIZATION` |
+
+<details><summary>Deliberate divergences from the Rust oracle in this module</summary>
+
+- **`prani_vec_with_capacity` and `prani_vec_reserve` / `n`** — Neither has an oracle function behind it. Rust's `Vec` took a `usize`, which cannot be negative, and had no 2^28 limit.
+
+</details>
 
 ### `src/dsp.cyr`
 
@@ -196,7 +284,7 @@ format itself:
 
 | Function | Parameter | Accepted range | Rejects with |
 |---|---|---|---|
-| `preset_from_json_str` | `name` | must be a JSON string node (present + string-typed) | `PRANI_ERR_INVALID_SPECIES` |
+| `preset_from_json_str` | `name` | must be a JSON string node (present + string-typed), and UTF-8, as every string in a document (2.4.0). `preset_make` takes any non-null name and `preset_to_json` writes its bytes, so a preset whose name is not UTF-8 writes a document this refuses | `PRANI_ERR_INVALID_SPECIES` |
 | `preset_from_json_str` | `species` | integer node, [0, PRANI_SP_COUNT) i.e. 0..12 | `PRANI_ERR_INVALID_SPECIES` |
 | `preset_from_json_str` | `size` | integer node, f64 in [0.1, 10.0] | `PRANI_ERR_INVALID_SPECIES` |
 | `preset_from_json_str` | `f0_offset` | integer node, f64 in +/-(f0_max - f0_min) FOR THE DECLARED SPECIES (Wolf +/-1050, Cricket +/-5000, Lion +/-160, ...) | `PRANI_ERR_INVALID_SPECIES` |
@@ -411,14 +499,15 @@ format itself:
 - **`crvoice_vocalize_with_intent` / `voc`** — DELIBERATE. The oracle's Vocalization was an enum -- 99 was unrepresentable, so it never had to decide. The port carries the tag as i64. Rejecting is forced by the enum->int erasure.
 - **`crvoice_vocalize_with_intent` / `intent`** — DELIBERATE, same enum->int erasure as voc.
 - **`crvoice_vocalize_with_intent` / `duration`** — DELIBERATE. Rust's saturating `as usize` turned NaN and negatives into 0, so the oracle also returned an empty buffer as a success. We report instead of fabricating a plausible empty answer (ADR-0001's philosophy). For +inf the oracle saturated to usize::MAX and would have tried to render it; both behaviours are bugs.
-- **`crvoice_vocalize_with_intent` / `num_samples (derived: effective_duration * sample_rate)`** — DELIBERATE, same class as the duration guard. The ceiling is a further divergence: the oracle's `Vec` had no 2^28 limit. Nothing that worked is lost, because past it the port could only exit the process; `stream_new` carries longer renders.
+- **`crvoice_vocalize_with_intent` / `num_samples (derived: effective_duration * sample_rate)`** — DELIBERATE, same class as the duration guard. The ceiling is a further divergence: the oracle's `Vec` had no 2^28 limit. Nothing that worked is lost: past it a render ended the process through cyrius 6.7.20, and has been an error since. `stream_new` carries longer renders.
 - **`crvoice_apply_nasal_antiformant` / `nasal_fraction`** — DELIBERATE but inert. Rust's saturating cast made NaN and negatives 0, so the oracle also no-opped. We report.
 
 </details>
 
 **111 guards across 11 modules** — 109 from the 2.0.5 sweep (the number ADR-0006
 records), plus the two species point-of-use guards 2.0.6 added to `voice.cyr` and
-`stream.cyr`, marked ADDED 2.0.6 in the tables above.
+`stream.cyr`, marked ADDED 2.0.6 in the tables above. Rows that later releases added are
+not in that count.
 
 ## Not guarded, and why
 
@@ -495,14 +584,14 @@ function that consumes it checks the voice's own derived values.
 - preset_make(name, species, size, f0_offset, breathiness) - returns a VoicePreset with NO error channel, the same shape as the crvoice_with_* builders it feeds. Guarding it would require inventing a channel, which decision 2 excludes and roadmap 2.2.0 owns. Its unchanged contract is PINNED in the test file (preset_make with a NaN size still returns a preset and stores the NaN verbatim) so 2.2.0 has to notice it is changing this.
 - preset_build(self) - the point of use the brief flagged, but it returns a CreatureVoice and nothing else, so it also has no error channel; giving it one is the same 2.2.0 constructor-contract change. A preset from the codec can no longer carry an out-of-range field; a preset assembled by hand through preset_make still can, and its NaN passes every f64_clamp in the chain (F11). That remaining path to svara is closed at the fallible consumers downstream (crvoice_vocalize / the tract constructor, both of which return PRANI_ERR_*) - voice.cyr's and tract.cyr's files, not mine. Reasoning is written into the function's doc comment.
 - preset_to_json(self, sb) - it does return a code (0), so a null-self/null-sb guard would fit without a signature change, but null pointers are not numeric-range input and no other *_to_json in the port guards them; guarding only preset's would make the four codecs inconsistent. Left for the same constructor-contract pass.
-- The 11 built-in preset constructors and preset_all - trusted input, no caller-supplied numbers. Asserted to sit inside every range above (all 11 serialize and deserialize back bit-identically), which is what makes the guards 'only ever reject a document prani did not write' true rather than assumed.
+- The 11 built-in preset constructors and preset_all - trusted input, no caller-supplied numbers. Asserted to sit inside every range above (all 11 serialize and deserialize back bit-identically), which is what makes the guards 'only ever reject a document prani did not write' true rather than assumed. (Since 2.4.0 the parser refuses one prani did write: a preset whose name is not UTF-8.)
 
 **`src/sequence.cyr`**
 
 - sequence_call_phrase_new — no numeric parameter to range. Its elements were ranged when built and are ranged again by the synthesize pre-pass (which is also where the element count is bounded); documented in the function comment.
 - vocalization / intent discriminants at the CONSTRUCTORS (guarded only at the JSON codec). An unsupported vocalization is already reported at synthesis by species_supports_vocalization -> PRANI_ERR_INVALID_VOCALIZATION, and 'unknown intent -> neutral, preserving totality' is vocalization.cyr's stated port contract for a #[non_exhaustive] Rust enum — not this module's to redefine. The codec is different: that is where a nonsense discriminant arrives from outside prani, and serde rejected it there too.
 - An UPPER bound on sample_rate. ADR-0001 refuses to restate svara's threshold in prani ('a constant derived from a dependency goes stale silently'); the MAX_SAMPLES product test catches an absurd rate through the thing it actually drives.
-- The intent duration_scale (<= 2.0) inside the bout's allocation estimate — a deliberate <=2x under-estimate, documented, leaving the effective ceiling still 8x below the measured abort. Including it would couple sequence.cyr to prani_intent_modifiers for no safety gain.
+- The intent duration_scale (<= 2.0) inside the bout's allocation estimate — a deliberate <=2x under-estimate, documented, leaving the effective ceiling still 8x below the 2^28 samples one vec holds. Including it would couple sequence.cyr to prani_intent_modifiers for no safety gain.
 - CallBout_from_json_str / CallElement_from_json_str — #derive(Serialize)-generated, so no guard can be written inside them. Covered instead by the point-of-use recheck in sequence_call_bout_synthesize / sequence_call_phrase_synthesize, which is every path from those codecs to svara.
 - The RESULT of prani_vec_push_zeros is now checked at all three call sites, but as defense in depth only: after the guards its count cannot be negative. Flagged as unreachable in the comments rather than presented as a fix.
 

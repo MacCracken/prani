@@ -32,6 +32,11 @@ What cyrius 6.7.18 allows, measured with probes on cycc 6.7.18:
   caller. A body with a `var`, an `if` or a third parameter is not inlined.
 - svara, naad, hisab and bayan are f64 in both builds.
 
+*Since 2.4.0, on cyrius 6.7.24,* two of these have changed. An `#inline` body may
+branch, and its replay reads each argument in place. `f32` can be a return type
+(6.7.23), which was tried on the primitives and ran up to 7% more instructions, so they
+still return the word.
+
 ## Decision
 
 **A real is the build's float. It is an f64 unless the build defines `PRANI_F32`, and
@@ -46,9 +51,9 @@ prani's source is written once, over the primitives in `src/real.cyr`: `pr_mul`,
 `pr_lt`, `pr_from`, `pr_to64` and the rest. In the f32 build each primitive is an
 `#inline` f32 operation, so `pr_mul(a, b)` is one `mulss`.
 
-The f64 build does not compile that source. cycc 6.7.18 copies every argument of an
-`#inline` replay into a slot of its own. Through the primitives the f64 build measured
-**1.09× 2.2.1** across the 18 benchmarks (six alternating rounds, median of medians),
+*Through 2.3.3* the f64 build did not compile that source. cycc 6.7.18 copies every
+argument of an `#inline` replay into a slot of its own. Through the primitives the f64
+build measured **1.09× 2.2.1** across the 18 benchmarks (six alternating rounds, median of medians),
 `emotion_evaluate` **1.30×** and the cricket **1.18×**. A compare tested with `== 1`
 after a replay cost 2× a builtin compare. So `scripts/gen-f64.sh` writes
 `src/f64/<module>.cyr` for each module that does arithmetic. That is the same text,
@@ -57,8 +62,15 @@ PRANI_F32` block reduced to its `#else` arm. Each module is guarded so that exac
 one of the pair compiles. The generated files are committed, as `dist/` is, and
 `gen-f64.sh --check` fails on a stale one.
 
-**The f64 build is 2.2.1's arithmetic, operation for operation.** The whole-surface
-sweep (716,010 lines: 404 renders, 26 documents, 953 hostile cases) is byte-identical
+*Amended in 2.4.0.* **Both builds compile the same source.** `src/f64/` and
+`scripts/gen-f64.sh` are gone. cyrius 6.7.23 made an `#inline` replay read its arguments
+in place, and on 6.7.24 the primitives cost nothing: the bench suite runs 23,371 million
+instructions through them and 23,373 million with each spelled as its builtin, and a
+compare costs the same bare, with `== 1`, with `== 0` or with `!`. What the generator also checked is kept, as `scripts/check-format.sh`: no f64
+value in the code both builds compile, and every module listed in `[lib].modules`.
+
+**The f64 build was 2.2.1's arithmetic, operation for operation, at 2.3.0.** The
+whole-surface sweep (716,010 lines: 404 renders, 26 documents, 953 hostile cases) is byte-identical
 to tag 2.2.1, JSON included, and the benchmarks are back to 2.2.1's speed
 (a median of medians of 1.001× 2.2.1 over six alternating rounds, every synthesis
 benchmark within 0.992–1.019×).
@@ -178,22 +190,29 @@ bits set, which through 2.3.1 was measured as the real in its low half.
   what one build happened to produce. Error codes and reals cannot be confused in the
   f32 build, because every f32 real is a non-negative word.
 - **Negative.** Two builds to test: CI runs every suite, the examples and the fuzz
-  harness in both. `src/f64/` is generated and must be regenerated after any source
-  change (`sh scripts/gen-f64.sh`; CI checks it). In the f32 build every svara call
+  harness in both. Through 2.3.3 `src/f64/` was generated and had to be regenerated
+  after any source change. In the f32 build every svara call
   widens its inputs and narrows its output, per sample on the render path
-  (the f32 build measures 1.085× the f64 build, `emotion_evaluate` 1.30×: the same
-profile the primitives cost the f64 build, so the cost is the `#inline` copy, not f32
-arithmetic, and it goes when cycc stops copying). A request past 2^24 samples is a count f32 cannot hold exactly. A
+  (at 2.3.0 the f32 build measured 1.085× the f64 build, `emotion_evaluate` 1.30×: the
+  same profile the primitives cost the f64 build, so the cost was the `#inline` copy, not
+  f32 arithmetic, and it went when cycc stopped copying). A request past 2^24 samples is a count f32 cannot hold exactly. A
   derive-serialized struct's accessors in the f32 build are accessors-only, and the
   64-bit shadow is a second struct per type.
 - **Neutral.** The generated twins and the primitive layer exist because cyrius has no
   type alias and `#inline` copies its arguments. If either changes, the twins can go.
+  *It did, and they went in 2.4.0.* The f32 build now runs 1.014× the f64 build's
+  instructions across the bench suite.
   The consumer floor is measured per format. It is cyrius 6.7.2 for both: a from-scratch consumer builds there and its output is byte-identical to 6.7.18's. That held only after cycc 6.7.2's miscompile of `!` on a float builtin's result was kept out of the f64 build (a negated compare is written `== 0`; see `src/real.cyr`).
-  *Since 2.3.2 (audit A1–A4)* `gen-f64.sh` refuses a source it cannot read exactly: it
-  recognises a directive by its first word, fails on an unbalanced or unknown one, and
-  leaves strings alone. It checks that `[lib].modules` lists each source with its twin,
-  and lints the code the f32 build compiles for f64 arithmetic outside an f32 arm. Through
-  2.3.1 a comment after `#else` dropped the f64 arm's last line and every gate passed.
+  *Since 2.4.0* the floor is cyrius 6.7.23 in both formats, which hisab 3.6.0 sets: it
+  declares functions that return `f32`. A consumer built there and on 6.7.24 writes the
+  same bytes.
+  *From 2.3.2 (audit A1–A4) until 2.4.0 deleted it,* `gen-f64.sh` refused a source it
+  could not read exactly: it recognised a directive by its first word, failed on an
+  unbalanced or unknown one, and left strings alone. Through 2.3.1 a comment after `#else`
+  had dropped the f64 arm's last line, and every gate passed. It also checked that
+  `[lib].modules` listed each source with its twin, and linted the code the f32 build
+  compiles for f64 arithmetic outside an f32 arm. `scripts/check-format.sh` keeps those
+  last two, without the twins.
 
 ## Alternatives considered
 

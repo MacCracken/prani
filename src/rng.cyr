@@ -20,9 +20,6 @@
 # #derive(Serialize) — PrRng_to_json / _from_json_str; the restored generator
 # resumes the exact stream (tested in tests/rng.tcyr).
 
-# prani:real-source
-#ifdef PRANI_F32
-
 var PRANI_RNG_DEFAULT_SEED = 42;                    # default deterministic seed
 
 var PRANI_PCG_MULT   = 6_364_136_223_846_793_005;   # PCG32 LCG multiplier
@@ -95,6 +92,3 @@ fn prani_rng_next_f32(self) {
     return pr_mul(pr_from(bits), PRANI_INV_I32MAX);
     #endif
 }
-
-# prani:real-source-end
-#endif

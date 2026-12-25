@@ -55,7 +55,9 @@ silently *empty* buffer rather than a crash.
 > none. The limit is `lib/vec.cyr`'s own constant, not a copy, for the reason
 > [ADR-0001](0001-check-svara-tract-constructor.md) refused to restate svara's floor:
 > the duplicate is what goes stale. It refuses exactly what could never have succeeded,
-> so every render that worked still does, and `stream_new` carries longer ones.
+> so every render that worked still does, and `stream_new` carries longer ones. (Since
+> cyrius 6.7.21 a checked push past the limit is refused instead of ending the process. The
+> check stays: nothing is rendered for a buffer that cannot exist.)
 
 > **Note, 2.1.0 (2026-11-07) — the roadmap item this ADR defers to moved.** Where this
 > ADR says "roadmap 2.1.0" it means the constructor contract, now numbered **2.2.0**.

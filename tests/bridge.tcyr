@@ -13,19 +13,13 @@
 
 include "src/real.cyr"
 include "src/error.cyr"
-include "src/f64/error.cyr"
 include "src/logging.cyr"
 include "src/rng.cyr"
-include "src/f64/rng.cyr"
 include "src/dsp.cyr"
-include "src/f64/dsp.cyr"
 include "src/vocalization.cyr"
 include "src/sequence.cyr"
-include "src/f64/sequence.cyr"
 include "src/species.cyr"
-include "src/f64/species.cyr"
 include "src/bridge.cyr"
-include "src/f64/bridge.cyr"
 include "tests/realt.cyr"
 
 alloc_init();
@@ -216,4 +210,4 @@ assert_eq(bridge_species_from_f0(TL_BRID_205_0), PRANI_SP_SONGBIRD, "2999.99... 
 assert_eq(bridge_species_from_f0(pr_from(39)), PRANI_SP_CROCODILIAN, "39 -> Crocodilian (below 40)");
 
 var rc = assert_summary();
-syscall(60, rc);
+syscall(SYS_EXIT, rc);

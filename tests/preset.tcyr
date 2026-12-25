@@ -23,25 +23,16 @@ include "lib/naad.cyr"
 include "lib/svara.cyr"
 include "src/real.cyr"
 include "src/error.cyr"
-include "src/f64/error.cyr"
 include "src/logging.cyr"
 include "src/rng.cyr"
-include "src/f64/rng.cyr"
 include "src/dsp.cyr"
-include "src/f64/dsp.cyr"
 include "src/vocalization.cyr"
 include "src/sequence.cyr"
-include "src/f64/sequence.cyr"
 include "src/species.cyr"
-include "src/f64/species.cyr"
 include "src/bridge.cyr"
-include "src/f64/bridge.cyr"
 include "src/tract.cyr"
-include "src/f64/tract.cyr"
 include "src/voice.cyr"
-include "src/f64/voice.cyr"
 include "src/preset.cyr"
-include "src/f64/preset.cyr"
 include "tests/realt.cyr"
 
 # ---- preset field value constants (IEEE-754 hex; decimals in comments) ------
@@ -611,9 +602,10 @@ assert_eq(t_pj_err(PRANI_SP_WOLF, T_1_0, 0, T_1_5), 1, "breathiness 1.5 rejected
 assert_eq(t_pj_err(PRANI_SP_WOLF, T_1_0, 0, 0), 0, "control: breathiness 0.0 (the floor) accepted");
 assert_eq(t_pj_err(PRANI_SP_WOLF, T_1_0, 0, T_1_0), 0, "control: breathiness 1.0 (the ceiling) accepted");
 
-test_group("preset_from_json_str -- prani's own output always roundtrips");
+test_group("preset_from_json_str -- every built-in preset roundtrips");
 # The parity guarantee the ranges rest on: the guards can only ever reject a
-# document prani did not write. Every built-in preset, serialized and read back,
+# document prani did not write. (The parser refuses one it did, a preset whose name is
+# not UTF-8: the name group below.) Every built-in preset, serialized and read back,
 # must survive with all four scalars bit-identical -- non-vacuous at 11.
 var rt_ok = 0;
 var rt_eq = 0;
@@ -655,24 +647,87 @@ assert_eq(preset_build(PRANI_ERR_ALLOC), PRANI_ERR_ALLOC, "an error handle passe
 assert_eq(t_pj_err(PRANI_SP_WOLF, T_NAN, 0, 0), 1, "the codec will not build that preset from JSON");
 
 # ================================================================
-test_group("2.2.1 -- the name escaper writes the stdlib's bytes, and every name reads back");
-# preset_to_json escapes the name with prani's own preset_json_add_cstr, because the
-# stdlib's str_builder_add_json_cstr is newer than cyrius 6.7.2, prani's consumer
-# floor: a 6.7.2 consumer of the first 2.2.1 draft could not build preset_to_json.
-# Held to the stdlib's output for every byte 1..255 on this toolchain, which has it.
-var je_buf = alloc(8);
-var je_same = 1;
+test_group("2.2.1 -- the name is escaped, and a UTF-8 name reads back");
+# Through 2.3.3 prani carried an escaper of its own, because the stdlib's
+# str_builder_add_json_cstr was newer than the oldest cyrius a consumer could use. It
+# had been held to the stdlib's bytes for all 255 one-byte names. 2.4.0 calls the
+# stdlib's, so the bytes are held here to what RFC 8259 asks for.
+# je_doc(name) -- preset_to_json's document for a wolf preset of that name.
+fn je_doc(name) {
+    var sb = str_builder_new();
+    preset_to_json(preset_make(name, PRANI_SP_WOLF, PR_ONE, 0, 0), sb);
+    return str_data(str_builder_build(sb));
+}
+# je_starts(b, want) -- 1 iff the document of the one-byte name b opens with `want`.
+fn je_starts(b, want) {
+    var nm = alloc(8);
+    store64(nm, b);   # the byte, then NULs
+    var doc = je_doc(nm);
+    var i = 0;
+    while (load8(want + i) != 0) {
+        if (load8(doc + i) != load8(want + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+assert_eq(je_starts(34, "{\"name\":\"\\\"\","), 1, "a quote is escaped");
+assert_eq(je_starts(92, "{\"name\":\"\\\\\","), 1, "a backslash is escaped");
+assert_eq(je_starts(8, "{\"name\":\"\\b\","), 1, "backspace by name");
+assert_eq(je_starts(9, "{\"name\":\"\\t\","), 1, "tab by name");
+assert_eq(je_starts(10, "{\"name\":\"\\n\","), 1, "line feed by name");
+assert_eq(je_starts(12, "{\"name\":\"\\f\","), 1, "form feed by name");
+assert_eq(je_starts(13, "{\"name\":\"\\r\","), 1, "carriage return by name");
+assert_eq(je_starts(1, "{\"name\":\"\\u0001\","), 1, "another control byte in hex");
+assert_eq(je_starts(31, "{\"name\":\"\\u001f\","), 1, "in lower case");
+assert_eq(je_starts(32, "{\"name\":\" \","), 1, "a space is not a control byte");
+assert_eq(je_starts(47, "{\"name\":\"/\","), 1, "a slash needs no escape");
+# and every one-byte ASCII name survives a roundtrip.
+var je_same = 0;
 var je_b = 1;
-while (je_b < 256) {
-    store64(je_buf, je_b);   # the byte, then NULs
-    var je_a = str_builder_new();
-    preset_json_add_cstr(je_a, je_buf);
-    var je_s = str_builder_new();
-    str_builder_add_json_cstr(je_s, je_buf);
-    if (streq(str_data(str_builder_build(je_a)), str_data(str_builder_build(je_s))) == 0) { je_same = 0; }
+while (je_b < 128) {
+    var je_nm = alloc(8);
+    store64(je_nm, je_b);
+    var je_v = preset_from_json_str(je_doc(je_nm));
+    if (prani_is_err(je_v) == 0) { je_same = je_same + streq(VoicePreset_name(je_v), je_nm); }
     je_b = je_b + 1;
 }
-assert_eq(je_same, 1, "all 255 one-byte names escape exactly as the stdlib escapes them");
+assert_eq(je_same, 127, "all 127 read back as they were written");
+# JSON text is UTF-8 (RFC 8259, section 8.1), and since bayan 1.11.2 a document with
+# other bytes in a string is refused. So a name that is not UTF-8, "é" in Latin-1 for
+# one, makes a preset and is written out byte for byte, and that document does not read
+# back. Through 2.3.3 on cyrius 6.7.18 it did. je_back(bytes) is 1 when the name, up to
+# seven bytes packed low byte first, reads back the same, and prani's code when the
+# document is refused.
+fn je_back(bytes) {
+    var nm = alloc(8);
+    store64(nm, bytes);
+    var v = preset_from_json_str(je_doc(nm));
+    if (prani_is_err(v) == 1) { return v; }
+    return streq(VoicePreset_name(v), nm);
+}
+var je_made = 0;
+var je_hi = 0;
+while (je_b < 256) {
+    var je_hb = alloc(8);
+    store64(je_hb, je_b);
+    if (prani_is_err(preset_make(je_hb, PRANI_SP_WOLF, PR_ONE, 0, 0)) == 0) { je_made = je_made + 1; }
+    if (je_back(je_b) == PRANI_ERR_INVALID_SPECIES) { je_hi = je_hi + 1; }
+    je_b = je_b + 1;
+}
+assert_eq(je_made, 128, "each of the 128 bytes past ASCII makes a preset");
+assert_eq(je_hi, 128, "and none of them reads back");
+assert_eq(je_starts(0xE9, "{\"name\":\"\xE9\","), 1, "though the byte is written as it is");
+assert_eq(je_back(0x80C2), 1, "U+0080, the first of two bytes, reads back");
+assert_eq(je_back(0xA9C3), 1, "so does U+00E9, the same letter in UTF-8");
+assert_eq(je_back(0xBFDF), 1, "U+07FF, the last of two");
+assert_eq(je_back(0x80A0E0), 1, "U+0800, the first of three");
+assert_eq(je_back(0xBFBFEF), 1, "U+FFFF, the last of three");
+assert_eq(je_back(0x808090F0), 1, "U+10000, the first of four");
+assert_eq(je_back(0xBFBF8FF4), 1, "U+10FFFF, the last there is");
+assert_eq(je_back(0x80C0), PRANI_ERR_INVALID_SPECIES, "an overlong form is not UTF-8");
+assert_eq(je_back(0x80A0ED), PRANI_ERR_INVALID_SPECIES, "nor is a surrogate");
+assert_eq(je_back(0x808090F4), PRANI_ERR_INVALID_SPECIES, "nor is anything past U+10FFFF");
+assert_eq(je_back(0x8090F0), PRANI_ERR_INVALID_SPECIES, "nor is a character cut short");
 # A name holding every ASCII control byte, a quote and a backslash survives a roundtrip.
 var je_name = alloc(40);
 var je_i = 0;
@@ -691,4 +746,4 @@ assert_eq(prani_is_err(je_back), 0, "a name of control bytes, a quote and a back
 assert_eq(streq(VoicePreset_name(je_back), je_name), 1, "byte for byte");
 
 var rc = assert_summary();
-syscall(60, rc);
+syscall(SYS_EXIT, rc);

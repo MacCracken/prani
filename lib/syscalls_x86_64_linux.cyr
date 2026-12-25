@@ -51,6 +51,7 @@ enum SysNr {
     SYS_FDATASYNC = 75;
     SYS_GETCWD = 79;
     SYS_CHDIR = 80;
+    SYS_FCHDIR = 81;        # → sys_fchdir (6.7.20)
     SYS_MKDIR = 83;
     SYS_RMDIR = 84;
     SYS_UNLINK = 87;
@@ -84,6 +85,7 @@ enum SysNr {
     SYS_CLONE = 56;
     SYS_MUNMAP = 11;
     SYS_FUTEX = 202;
+    SYS_CLOCK_GETTIME = 228;      # → sys_clock_gettime (6.7.22)
     SYS_GETTID = 186;
     SYS_SET_TID_ADDRESS = 218;
     SYS_EXIT_GROUP = 231;
@@ -93,6 +95,13 @@ enum SysNr {
     SYS_SECCOMP = 317;
     SYS_GETRANDOM = 318;
     SYS_EXECVEAT = 322;
+    # 6.7.20 — Linux 5.2's fd-based mount API (past 424 the table is shared by every arch, so
+    # one number each and no ESYSXLAT row). Wrappers: lib/syscalls_linux_common.cyr.
+    SYS_OPEN_TREE = 428;
+    SYS_MOVE_MOUNT = 429;
+    SYS_FSOPEN = 430;
+    SYS_FSCONFIG = 431;
+    SYS_FSMOUNT = 432;
     SYS_PIDFD_OPEN = 434;         # pidfd_open(pid, flags) → fd readable on child exit (Linux 5.3+)
     SYS_LANDLOCK_CREATE_RULESET = 444;
     SYS_LANDLOCK_ADD_RULE = 445;
@@ -196,8 +205,11 @@ enum SysNr {
     SYS_UNLINKAT = 263;
     SYS_RENAMEAT = 264;
     SYS_LINKAT = 265;
+    SYS_SYMLINKAT = 266;    # → sys_symlinkat (6.7.22)
+    SYS_READLINKAT = 267;   # → sys_readlinkat (6.7.22)
     SYS_FCHMODAT = 268;
     SYS_UTIMENSAT = 280;
+    SYS_FCHMODAT2 = 452;    # Linux 6.6; one number on every arch → sys_fchmodat2 (6.7.22)
 }
 
 # ================================================================

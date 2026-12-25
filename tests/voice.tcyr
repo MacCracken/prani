@@ -24,23 +24,15 @@ include "lib/naad.cyr"
 include "lib/svara.cyr"
 include "src/real.cyr"
 include "src/error.cyr"
-include "src/f64/error.cyr"
 include "src/logging.cyr"
 include "src/rng.cyr"
-include "src/f64/rng.cyr"
 include "src/dsp.cyr"
-include "src/f64/dsp.cyr"
 include "src/vocalization.cyr"
 include "src/sequence.cyr"
-include "src/f64/sequence.cyr"
 include "src/species.cyr"
-include "src/f64/species.cyr"
 include "src/bridge.cyr"
-include "src/f64/bridge.cyr"
 include "src/tract.cyr"
-include "src/f64/tract.cyr"
 include "src/voice.cyr"
-include "src/f64/voice.cyr"
 include "tests/realt.cyr"
 
 # ---- test constants (IEEE-754 hex) -----------------------------------------
@@ -938,11 +930,12 @@ assert_eq(crvoice_vocalize(gv, PRANI_VOC_HOWL, T_SR, pr_neg(T_1_0)), PRANI_ERR_I
   "negative duration -> PRANI_ERR_INVALID_VOCALIZATION");
 # num_samples overflow: 1e300 s is FINITE and passes the duration guard, but
 # 1e300 * 44100 does not fit an i64. f64_to saturates that to i64::MAX, past any
-# floor check, and the render loop then aborts the process. Ranged before the cast.
+# floor check, so the count is ranged before the cast.
 assert_eq(crvoice_vocalize(gv, PRANI_VOC_HOWL, T_SR, T_1E300), PRANI_ERR_INVALID_VOCALIZATION,
   "1e300 s (finite, overflows num_samples) -> PRANI_ERR_INVALID_VOCALIZATION");
-# And a product that fits an i64 but cannot be one vec: past VEC_CAP_MAX the
-# render ends in a process exit, so it is refused before it starts.
+# And a product that fits an i64 but cannot be one vec: past VEC_CAP_MAX no buffer
+# can hold it, so it is refused before it starts. (The render ended in a process exit
+# until cyrius 6.7.21.)
 # The smallest count past the limit that the build's format can ask for: 2^28 + 1 in
 # f64, and 2^28 + 32 in f32, whose spacing at 2^28 is 32 (2^28 + 1 rounds to 2^28).
 assert_eq(crvoice_vocalize(gv, PRANI_VOC_HOWL, pr_from(VEC_CAP_MAX + t_per(1, 32)), T_1_0),
@@ -1484,4 +1477,4 @@ assert_eq(f64_le(f64_abs(f64_sub(pr_to64(vec_get(k7, 1)), 0xbf603854359735c9)), 
   "its pole radius is held at 0.999");
 
 var rc = assert_summary();
-syscall(60, rc);
+syscall(SYS_EXIT, rc);

@@ -1,0 +1,28 @@
+# alloc_scope.cyr — the allocation-scope state every alloc() backend reads (6.7.19).
+# A peer of lib/alloc.cyr: it includes this file ahead of its per-target backends, and each
+# backend (alloc_windows / alloc_macos / alloc_agnos / alloc_cx) includes it too, so a backend
+# file read on its own names only declared variables. The API (alloc_push, alloc_pop,
+# alloc_scope_used) and the routing helpers are in lib/alloc.cyr, beside alloc_via.
+#
+# ALLOCATION SCOPES. `alloc_push(al)` routes every alloc() to the Allocator `al` until the
+# matching `alloc_pop()`, so a consumer contains what the libraries it calls allocate (one
+# arena per step, reset per step) without those libraries taking an Allocator parameter.
+# Each backend's alloc() tests `_alloc_scope` right after its size checks: the unscoped path
+# costs one load and one compare. Once a thread has started (`_threads_active`, lib/atomic.cyr)
+# nothing routes and alloc_push refuses (-1): the scope is one process-wide word, and a second
+# thread allocating into a scope another thread resets is a use-after-free (6.7.19's D7).
+# Sixteen scopes may nest; each saves the scope it covers and that scope's byte count.
+# ⛔ lib/alloc.cyr is COMPILER SOURCE: keep this file to declarations cybs compiles (no const;
+# the array typed `: i64[N]`, which is N*8 bytes under cybs and cycc alike). CHANGELOG [6.7.19]
+include "lib/atomic.cyr"
+
+var _alloc_scope = 0;              # the innermost open scope's Allocator; 0 = the global heap
+var _alloc_scope_n = 0;            # scopes open
+var _alloc_scope_bytes = 0;        # bytes alloc() routed to the innermost scope since its push
+var _alloc_scope_saved: i64[32];   # per open scope: { the scope it covered, that one's bytes }
+
+# THE SPARE ARENA CHUNKS (6.7.22): what arena_free gave back, 64 lists hashed by capacity and linked
+# through the chunk header's next word, under _alloc_lock. Declared here because every backend's
+# alloc_reset() drops them (the heap they sit in is re-issued); the code is in lib/alloc.cyr's arena
+# section. CHANGELOG [6.7.22]
+var _arena_spare: i64[64];
