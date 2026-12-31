@@ -63,6 +63,12 @@ fn prani_rng_next_u32(self) {
 fn prani_rng_new(seed) {
     var self = prani_alloc(sizeof(PrRng));
     if (self < 0) { return self; }   # PRANI_ERR_ALLOC (2.2.0)
+    return prani_rng_seed(self, seed);
+}
+
+# seed(self, seed) -- put a generator where prani_rng_new(seed) starts one, in the
+# storage it has (2.4.1). Returns it.
+fn prani_rng_seed(self, seed) {
     PrRng_set_state(self, 0);
     PrRng_set_inc(self, (seed << 1) | 1);
     prani_rng_next_u32(self);

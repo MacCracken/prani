@@ -179,18 +179,46 @@ fn crtract_options_new(subharmonic_amp, perturbation_scale) {
 #   dc_blocker   : DcBlocker ptr (applied to all synthesis output)
 #   noise_filter : naad BiquadFilter ptr for noise shaping, or 0 (== None)
 #   clock        : samples rendered so far, the raw oscillators' time (ADR-0009)
-#   glottal      : svara GlottalSource ptr of a laryngeal or syringeal tract, which
-#                  every voiced render restarts, or 0 (2.4.0, crtract_glottal_start).
-#                  Not state: no render reads what another left in it, so it is not
-#                  serialized.
+#   glottal      : svara GlottalSource ptr of a laryngeal or syringeal tract, or 0
+#                  (2.4.0). The first voiced render starts it, and it goes on through
+#                  the later ones (2.4.1, ADR-0016, crtract_glottal_next). It is
+#                  svara's state, so like the filters it is not serialized (ADR-0005).
+#   sounding     : 1 once the source was started, 0 before and after crtract_reset
+#   tone1, tone2 : how far the two tones of a syrinx above 2 kHz have got, in turns,
+#                  [0, 1) (2.4.1, ADR-0016). f64 in both builds: phase stays f64
+#                  (ADR-0010).
+#   phase64      : `phase` before it was rounded, in the f32 build (crtract_phase64)
 # serde RESTORED via crtract_to_json / crtract_from_json_str (below): the
 # reconstructable state roundtrips; the opaque svara tract is rebuilt from params.
 # ================================================================
 #derive(accessors)
 struct CreatureTract {
     tract; params; rng; sample_rate; phase; dc_blocker; noise_filter;
-    clock; glottal;
+    clock; glottal; sounding; tone1; tone2; phase64;
 }
+
+#ifdef PRANI_F32
+# crtract_phase64(self) -- the f32 build's running phase in f64, as the last render left
+# it, or `phase` where that was set some other way since: a document, a reset, a setter
+# (2.4.1). A render rounds its phase once, into `phase` (ADR-0010, audit B4), which is
+# what a caller reads. But a call is made of many renders, and a phase begun from the
+# rounded one each time crossed from a purr's pulse to its pause a sample early or late,
+# which moves every draw of its noise: the same purr was another one in blocks.
+#must_use
+fn crtract_phase64(self) {
+    var ph64 = CreatureTract_phase64(self);
+    if (pr_of64(ph64) == CreatureTract_phase(self)) { return ph64; }
+    return pr_to64(CreatureTract_phase(self));
+}
+
+# crtract_store_phase64(self, ph64) -- leave the phase for the next render, and rounded
+# once for whoever reads it.
+fn crtract_store_phase64(self, ph64) {
+    CreatureTract_set_phase64(self, ph64);
+    CreatureTract_set_phase(self, pr_of64(ph64));
+    return 0;
+}
+#endif
 
 # crtract_in_band(est, below, nyquist) -- a formant kept inside the band. svara
 # refuses a five-formant target if any formant is not below Nyquist, and the tract
@@ -238,9 +266,10 @@ fn crtract_skirt_amp(tract, i, est, bw, nyquist) {
 
 # crtract_place_amps(tract, f0, f1, f2, b0, b1, b2, nyquist) -- crtract_skirt_amp for
 # the five formants a target was built from (F4/F5 and B4/B5 estimated as
-# crtract_new does), then one rebuild of svara's bank from its own record if any was
-# placed. svara copies a record's values and does not check an amplitude, so this
-# neither allocates nor can fail on a target svara just accepted.
+# crtract_new does), then one update of svara's bank from its own record if any was
+# placed. svara does not check an amplitude, so this neither allocates nor can fail on
+# a target svara just accepted. The update keeps what rings in the bank (2.4.1,
+# ADR-0016), where svara_tract_set_formants, called here through 2.4.0, silences it.
 fn crtract_place_amps(tract, f0, f1, f2, b0, b1, b2, nyquist) {
     var n = crtract_skirt_amp(tract, 0, f0, b0, nyquist);
     n = n + crtract_skirt_amp(tract, 1, f1, b1, nyquist);
@@ -248,7 +277,42 @@ fn crtract_place_amps(tract, f0, f1, f2, b0, b1, b2, nyquist) {
     n = n + crtract_skirt_amp(tract, 3, pr_mul(f2, PR_TR_1_3), pr_mul(b2, PR_TR_1_2), nyquist);
     n = n + crtract_skirt_amp(tract, 4, pr_mul(f2, PR_TR_1_5), pr_mul(b2, PR_TR_1_4), nyquist);
     if (n == 0) { return SVARA_ERR_NONE; }
-    return svara_tract_set_formants(tract, SvVocalTract_formants(tract));
+    return svara_formant_filter_update(SvVocalTract_filter(tract), SvVocalTract_formants(tract));
+}
+
+# crtract_shape(tract, sr, f0, f1, f2, b0, b1, b2) -- give svara's tract the five
+# formants of a voice whose first three are these: F4/F5 estimated at 1.3x/1.5x F3 and
+# B4/B5 at 1.2x/1.4x B3, each formant kept in band (crtract_in_band), as wide as it is
+# specified (crtract_bw64) and as loud as its resonance is where it was placed. What
+# rings in the tract rings on: svara_tract_retarget moves the resonances under their
+# state, as a mouth moves (2.4.1, ADR-0016). Through 2.4.0 crtract_new and
+# crtract_set_formant_blend each had a copy of this, through
+# svara_tract_set_formants_from_target, which silences the tract first; a new tract is
+# silent already, so for it the two are the same. The target is on the stack (80 bytes,
+# ten f64s, pinned in tests/tract.tcyr), not one svara allocates and never checks:
+# svara copies its values out. Returns SVARA_ERR_NONE or svara's error, which leaves
+# the tract as it was.
+#must_use
+fn crtract_shape(tract, sr, f0, f1, f2, b0, b1, b2) {
+    var vt[80];
+    var ny = pr_mul(sr, PR_HALF);
+    var f3 = pr_mul(f2, PR_TR_1_3);
+    var f4 = pr_mul(f2, PR_TR_1_5);
+    var f0p = crtract_in_band(f0, 0, ny);     # audit D3, 2.3.2
+    var f1p = crtract_in_band(f1, f0p, ny);
+    var f2p = crtract_in_band(f2, f1p, ny);
+    var f3e = crtract_in_band(f3, f2p, ny);   # audit B2 (ADR-0009)
+    var f4e = crtract_in_band(f4, f3e, ny);
+    var bw0 = crtract_bw64(b0, f0p, sr);   # ADR-0015
+    var bw1 = crtract_bw64(b1, f1p, sr);
+    var bw2 = crtract_bw64(b2, f2p, sr);
+    var bw3 = crtract_bw64(pr_mul(b2, PR_TR_1_2), f3e, sr);
+    var bw4 = crtract_bw64(pr_mul(b2, PR_TR_1_4), f4e, sr);
+    var target = svara_vowel_target_set(&vt,
+      pr_to64(f0p), pr_to64(f1p), pr_to64(f2p), pr_to64(f3e), pr_to64(f4e), bw0, bw1, bw2, bw3, bw4);
+    var rc = svara_tract_retarget(tract, target);
+    if (svara_is_err(rc) == 1) { return rc; }
+    return crtract_place_amps(tract, f0, f1, f2, b0, b1, b2, ny);   # ADR-0013
 }
 
 # new(params, sample_rate) -- CreatureTract::new. Configures the svara tract
@@ -296,32 +360,13 @@ fn crtract_new(params, sample_rate) {
     var b1 = SpeciesParams_bandwidth1(params);
     var b2 = SpeciesParams_bandwidth2(params);
 
-    # F4/F5 estimated at 1.3x/1.5x F3; B4/B5 at 1.2x/1.4x B3. 2.2.0: the target is
-    # on the stack (80 bytes, see crtract_set_formant_blend), not one
-    # svara allocates and never checks: the setter copies its values out.
-    var vt[80];
-    var ny = pr_mul(sample_rate, PR_HALF);
-    var f0p = crtract_in_band(f0, 0, ny);     # audit D3, 2.3.2
-    var f1p = crtract_in_band(f1, f0p, ny);
-    var f2p = crtract_in_band(f2, f1p, ny);
-    var f3e = crtract_in_band(pr_mul(f2, PR_TR_1_3), f2p, ny);   # audit B2 (ADR-0009)
-    var f4e = crtract_in_band(pr_mul(f2, PR_TR_1_5), f3e, ny);
-    var bw0 = crtract_bw64(b0, f0p, sample_rate);   # ADR-0015
-    var bw1 = crtract_bw64(b1, f1p, sample_rate);
-    var bw2 = crtract_bw64(b2, f2p, sample_rate);
-    var bw3 = crtract_bw64(pr_mul(b2, PR_TR_1_2), f3e, sample_rate);
-    var bw4 = crtract_bw64(pr_mul(b2, PR_TR_1_4), f4e, sample_rate);
-    var target = svara_vowel_target_set(&vt,
-      pr_to64(f0p), pr_to64(f1p), pr_to64(f2p), pr_to64(f3e), pr_to64(f4e), bw0, bw1, bw2, bw3, bw4);
     # The Rust's `if let Err(e) = ... { warn!(...) }` then continue rendered svara's
     # default vowel as this species. 2.3.2 returns the refusal (audit D3).
-    var fmt_rc = svara_tract_set_formants_from_target(tract, target);
+    var fmt_rc = crtract_shape(tract, sample_rate, f0, f1, f2, b0, b1, b2);
     if (svara_is_err(fmt_rc) == 1) {
         prani_log_error("prani: svara refused the species formants");
         return prani_from_svara(fmt_rc);
     }
-    var amp_rc = crtract_place_amps(tract, f0, f1, f2, b0, b1, b2, ny);   # ADR-0013
-    if (svara_is_err(amp_rc) == 1) { return prani_from_svara(amp_rc); }
     crtract_calibrate_rate(tract, sample_rate);   # ADR-0014
 
     # naad-backend: pre-build a bandpass for NoiseOnly (snakes). Error -> None(0).
@@ -362,6 +407,10 @@ fn crtract_new(params, sample_rate) {
     CreatureTract_set_noise_filter(self, noise_filter);
     CreatureTract_set_clock(self, 0);
     CreatureTract_set_glottal(self, glottal);
+    CreatureTract_set_sounding(self, 0);
+    CreatureTract_set_tone1(self, 0);
+    CreatureTract_set_tone2(self, 0);
+    CreatureTract_set_phase64(self, 0);
     return self;
 }
 
@@ -402,10 +451,29 @@ fn crtract_to_json(self, sb) {
     # a sample count, written as a plain integer, not as f64 bits.
     str_builder_add_cstr(sb, ",\"clock\":");
     str_builder_add_int(sb, CreatureTract_clock(self));
+    # 2.4.1 (ADR-0016): and so are the two tones' phases, f64 in both builds.
+    str_builder_add_cstr(sb, ",\"tone1\":");
+    str_builder_add_int(sb, CreatureTract_tone1(self));
+    str_builder_add_cstr(sb, ",\"tone2\":");
+    str_builder_add_int(sb, CreatureTract_tone2(self));
     str_builder_add_cstr(sb, ",\"params\":");
     SpeciesParams_to_json(CreatureTract_params(self), sb);
     str_builder_add_cstr(sb, "}");
     return 0;
+}
+
+# crtract_turn_from(root, key) -- the phase a document holds under `key`, as f64 bits: 0
+# where it has none, and PRANI_ERR_INVALID_TRACT for one that is no number in [0, 1]. A
+# phase is not negative, so its bits are not either, and the two can't be confused.
+#must_use
+fn crtract_turn_from(root, key) {
+    var node = bayan_json_v_obj_get_by_cstr(root, key);
+    if (node == 0) { return 0; }
+    if (bayan_json_v_is_int(node) == 0) { return PRANI_ERR_INVALID_TRACT; }
+    var turn = bayan_json_v_int(node);
+    if (turn < 0) { return PRANI_ERR_INVALID_TRACT; }
+    if (f64_le(turn, F64_ONE) == 0) { return PRANI_ERR_INVALID_TRACT; }   # f64-ok: a phase (ADR-0010)
+    return turn;
 }
 
 # from_json_str(json) -- rebuild a CreatureTract from crtract_to_json output.
@@ -437,6 +505,9 @@ fn crtract_to_json(self, sb) {
 #                        none, and 0 is exactly the time base such a tract had,
 #                        since it restarted at every call. Present, it must be
 #                        an integer and not negative.
+#   tone1       [0, 1]   the phases of a syrinx's two tones, in turns (2.4.1,
+#   tone2                ADR-0016), f64 bits in both builds. OPTIONAL: a document
+#                        written before 2.4.1 has none, and its tones begin at 0.
 #   dcb_x_prev  finite   filter memory. Any finite sample is legal -- these are
 #   dcb_y_prev  finite   post-amplitude audio values, so no magnitude band
 #                        belongs here -- but a non-finite one poisons every
@@ -483,6 +554,9 @@ fn crtract_from_json_str(json) {
         clock = bayan_json_v_int(n_clock);
         if (clock < 0) { return PRANI_ERR_INVALID_TRACT; }
     }
+    var tone1 = crtract_turn_from(root, "tone1");
+    var tone2 = crtract_turn_from(root, "tone2");
+    if ((tone1 | tone2) < 0) { return PRANI_ERR_INVALID_TRACT; }
     if (prani_finite2(dcb_x, dcb_y) == 0) { return PRANI_ERR_INVALID_TRACT; }
     if (prani_is_non_negative(dcb_r) == 0) { return PRANI_ERR_INVALID_TRACT; }
     if (pr_lt(dcb_r, PR_ONE) == 0) { return PRANI_ERR_INVALID_TRACT; }
@@ -498,6 +572,8 @@ fn crtract_from_json_str(json) {
     # then restore the serialized rng / phase / clock / dc_blocker state over the rebuild
     CreatureTract_set_phase(self, phase);
     CreatureTract_set_clock(self, clock);
+    CreatureTract_set_tone1(self, tone1);
+    CreatureTract_set_tone2(self, tone2);
     var rng = CreatureTract_rng(self);
     PrRng_set_state(rng, bayan_json_v_int(bayan_json_v_obj_get_by_cstr(root, "rng_state")));
     PrRng_set_inc(rng, bayan_json_v_int(bayan_json_v_obj_get_by_cstr(root, "rng_inc")));
@@ -561,12 +637,18 @@ fn crtract_from_json_str(json) {
 #    Re-solved in 2.3.3 (ADR-0015), by the same method against the same 56 renders and
 #    2.1.1's levels, when the formants began to render the widths the species give
 #    them rather than svara's b x sin(w0) (crtract_bw64). Wider resonances pass more of
-#    the voice: at 2.3.2's +7.37 dB the median was +10.82 dB. The gain is now -3.78 dB,
+#    the voice: at 2.3.2's +7.37 dB the median was +10.82 dB. The gain became -3.78 dB,
 #    and the 56 spread from -4.9 to +7.9 dB around it.
+#
+#    Re-solved in 2.4.1 (ADR-0016), by the same method, when a voice began to go on from
+#    block to block: that moved the median by -0.22 dB. The gain is now -3.56 dB, and the
+#    56 spread from -4.8 to +7.9 dB. It is the level at which a tract renders. A call is
+#    brought to a level of its own after that (ADR-0017, src/stream.cyr), which the gain
+#    does not move, so the method divides the call's level back out.
 #ifdef PRANI_F32
-var PR_TR_EXC_GAIN = 0x3F259A82;           # 0.646888862080535  (-3.78 dB), step 2 above (2.3.3)
+var PR_TR_EXC_GAIN = 0x3F29F13B;           # 0.663837151602031  (-3.56 dB), step 2 above (2.4.1)
 #else
-var PR_TR_EXC_GAIN = 0x3fe4b35045590aa8;   # 0.646888862080535  (-3.78 dB), step 2 above (2.3.3)
+var PR_TR_EXC_GAIN = 0x3fe53e276900043b;   # 0.663837151602031  (-3.56 dB), step 2 above (2.4.1)
 #endif
 
 # THE REFERENCE RATE (ADR-0014, audit V1, 2.3.2). prani's levels are calibrated at
@@ -714,10 +796,8 @@ fn crtract_glottal_new(clamped_f0, sr, params, pert) {
     return crtract_glottal_set(glottal, sr, params, pert);
 }
 
-# crtract_glottal_start(self, clamped_f0, sr, params, pert) -- the source for one
-# voiced render, at its first sample: exactly crtract_glottal_new's, in the storage the
-# tract has (2.4.0). The oracle builds a new source for every 20 ms block, and so did
-# prani, which kept 560 bytes of svara's per block in an arena that frees nothing.
+# crtract_glottal_start(self, clamped_f0, sr, params, pert) -- the tract's source at its
+# first sample: exactly crtract_glottal_new's, in the storage the tract has (2.4.0).
 # svara_glottal_restart (svara 3.15.0) puts a source where a new one starts and
 # allocates nothing. A tract without one, a bee's asked for a laryngeal render, still
 # gets a new source per call. Returns the source, or svara's negative error code.
@@ -726,11 +806,31 @@ fn crtract_glottal_start(self, clamped_f0, sr, params, pert) {
     if (glottal == 0) { return crtract_glottal_new(clamped_f0, sr, params, pert); }
     var rc = svara_glottal_restart(glottal, pr_to64(clamped_f0));
     if (svara_is_err(rc) == 1) { return rc; }
+    CreatureTract_set_sounding(self, 1);
+    return crtract_glottal_set(glottal, sr, params, pert);
+}
+
+# crtract_glottal_next(self, clamped_f0, sr, params, pert) -- the source for the next
+# voiced render: started for the first one, and for the others going on where the last
+# one left it, at a new pitch, which begins with the source's next period, as svara
+# has it (2.4.1, ADR-0016). The oracle builds a new source for every 20 ms block, and
+# prani restarted its own through 2.4.0. So every block had the same phase, the same
+# jitter and shimmer and the same noise: a call of one pitch was one block over and
+# over, a 50 Hz tone, and a voice below 50 Hz never got to its second period. Returns
+# the source, or svara's negative error code, which leaves the source as it was.
+fn crtract_glottal_next(self, clamped_f0, sr, params, pert) {
+    var glottal = CreatureTract_glottal(self);
+    # not begun, or a tract without a source of its own, which gets a new one per call
+    if ((CreatureTract_sounding(self) == 0) | (glottal == 0)) {
+        return crtract_glottal_start(self, clamped_f0, sr, params, pert);
+    }
+    var rc = svara_glottal_set_f0(glottal, pr_to64(clamped_f0));
+    if (svara_is_err(rc) == 1) { return rc; }
     return crtract_glottal_set(glottal, sr, params, pert);
 }
 
 # crtract_glottal_set(glottal, sr, params, pert) -- the settings of a voiced render, on
-# a source at its first sample: the species' breathiness, jitter and shimmer
+# its source: the species' breathiness, jitter and shimmer
 # (jitter/shimmer scaled by the block's perturbation, clamped to 0.05/0.1 as the oracle
 # does), with the breathiness converted for the excitation level above. Returns the
 # source.
@@ -742,6 +842,15 @@ fn crtract_glottal_set(glottal, sr, params, pert) {
     svara_glottal_set_jitter(glottal, pr_to64(pr_min(pr_mul(SpeciesParams_jitter(params), ps), PR_TR_0_05)));
     svara_glottal_set_shimmer(glottal, pr_to64(pr_min(pr_mul(SpeciesParams_shimmer(params), ps), PR_TR_0_1)));
     return glottal;
+}
+
+# crtract_turn64(turn, inc) -- a phase in turns, [0, 1), after another part `inc` of a
+# turn, [0, 1): f64 in both builds (ADR-0010).
+#must_use
+fn crtract_turn64(turn, inc) {
+    var t = f64_add(turn, inc);                                 # f64-ok: a phase (ADR-0010)
+    if (f64_ge(t, F64_ONE) == 1) { return f64_sub(t, F64_ONE); }   # f64-ok: a phase (ADR-0010)
+    return t;
 }
 
 # crtract_pitch_ok(f0, sr) -- 1 iff a source pitched at f0 can be rendered at sr:
@@ -803,7 +912,7 @@ fn crtract_synthesize_laryngeal_into(self, f0, num_samples, options, out) {
 
     # non-stationary perturbation: jitter/shimmer scaled by block intensity, and
     # the excitation at the oracle's level (see THE EXCITATION LEVEL above).
-    var glottal = crtract_glottal_start(self, clamped_f0, sr, params, pert);
+    var glottal = crtract_glottal_next(self, clamped_f0, sr, params, pert);
     if (svara_is_err(glottal) == 1) { return prani_from_svara(glottal); }
     var k = crtract_excitation_scale(pr_clamp(SpeciesParams_breathiness(params), 0, PR_ONE),
       crtract_pulse_peak(glottal), crtract_noise_scale(sr));   # ADR-0014
@@ -822,7 +931,7 @@ fn crtract_synthesize_laryngeal_into(self, f0, num_samples, options, out) {
         # re-rounded to the phase's grid at every sample, a frequency error of about
         # 1e-6 here and 1.7e-5 on the purr below, so a long stream drifted out of
         # phase without bound (0.27 cycles over 10 minutes of purr).
-        var ph64 = pr_to64(CreatureTract_phase(self));
+        var ph64 = crtract_phase64(self);
         var inc64 = f64_div(pr_to64(sub_f0), pr_to64(sr));
         #endif
         var i = 0;
@@ -843,7 +952,7 @@ fn crtract_synthesize_laryngeal_into(self, f0, num_samples, options, out) {
             i = i + 1;
         }
         #ifdef PRANI_F32
-        CreatureTract_set_phase(self, pr_of64(ph64));
+        crtract_store_phase64(self, ph64);
         #endif
     } else {
         # no-subharmonic path: inline svara_tract_synthesize's loop, pushing
@@ -897,7 +1006,7 @@ fn crtract_synthesize_syringeal_into(self, f0, num_samples, options, out) {
     var room = crtract_begin(output, num_samples);
     if (room < 0) { return room; }   # PRANI_ERR_ALLOC (2.2.0)
     if (pr_le(clamped_f0, pr_from(2000))) {
-        var glottal = crtract_glottal_start(self, clamped_f0, sr, params, pert);
+        var glottal = crtract_glottal_next(self, clamped_f0, sr, params, pert);
         if (svara_is_err(glottal) == 1) { return prani_from_svara(glottal); }
         var k = crtract_excitation_scale(pr_clamp(SpeciesParams_breathiness(params), 0, PR_ONE),
           crtract_pulse_peak(glottal), crtract_noise_scale(sr));   # ADR-0014
@@ -914,25 +1023,22 @@ fn crtract_synthesize_syringeal_into(self, f0, num_samples, options, out) {
         var f0_2 = pr_mul(clamped_f0, PR_TR_1_498);   # ~perfect fifth above
         var breathiness = SpeciesParams_breathiness(params);
         var rng = CreatureTract_rng(self);
-        var t0 = CreatureTract_clock(self);   # 2.2.1 (ADR-0009): continuous across calls
         var q = crtract_noise_scale(sr);        # ADR-0014
-        #ifdef PRANI_F32
-        # ADR-0010: the time and the phase in f64 (TIME AND PHASE STAY f64, real.cyr).
-        var sr64 = pr_to64(sr);
-        var w1 = f64_mul(F64_TAU, pr_to64(clamped_f0));
-        var w2 = f64_mul(F64_TAU, pr_to64(f0_2));
-        #endif
+        # 2.4.1 (ADR-0016): each tone's phase is added up, in turns, and goes on in the
+        # next render, so a new pitch bends the tone and does not break it. Through
+        # 2.4.0 it was the pitch times the tract's clock, and a change of the pitch
+        # moved it by that change times all the time gone by. f64 in both builds, and
+        # rounded once, as the sine is stored (ADR-0010).
+        var turn1 = CreatureTract_tone1(self);
+        var turn2 = CreatureTract_tone2(self);
+        var inc1 = f64_div(pr_to64(clamped_f0), pr_to64(sr));   # f64-ok: a phase (ADR-0010)
+        var inc2 = f64_div(pr_to64(f0_2), pr_to64(sr));         # f64-ok: a phase (ADR-0010)
         var i = 0;
         while (i < num_samples) {
-            #ifdef PRANI_F32
-            var t = pr_time(t0 + i, sr64);
-            var tone1 = pr_sinw(w1, t);
-            var tone2 = pr_mul(pr_sinw(w2, t), PR_TR_0_6);
-            #else
-            var t = pr_div(pr_from(t0 + i), sr);
-            var tone1 = pr_sin(pr_mul(pr_mul(PR_TAU, clamped_f0), t));
-            var tone2 = pr_mul(pr_sin(pr_mul(pr_mul(PR_TAU, f0_2), t)), PR_TR_0_6);
-            #endif
+            var tone1 = pr_of64(f64_sin(f64_mul(F64_TAU, turn1)));                      # f64-ok: a phase
+            var tone2 = pr_mul(pr_of64(f64_sin(f64_mul(F64_TAU, turn2))), PR_TR_0_6);   # f64-ok: a phase
+            turn1 = crtract_turn64(turn1, inc1);
+            turn2 = crtract_turn64(turn2, inc2);
             var noise = pr_mul(pr_mul(prani_rng_next_f32(rng), breathiness), q);   # ADR-0014
             # excitation = (tone1+tone2)*0.5*(1-breathiness) + noise
             var excitation = pr_add(
@@ -942,6 +1048,8 @@ fn crtract_synthesize_syringeal_into(self, f0, num_samples, options, out) {
             if (prani_vec_push(output, ty) < 0) { return PRANI_ERR_ALLOC; }
             i = i + 1;
         }
+        CreatureTract_set_tone1(self, turn1);
+        CreatureTract_set_tone2(self, turn2);
     }
     CreatureTract_set_clock(self, CreatureTract_clock(self) + num_samples);
     dcblocker_process_buffer(CreatureTract_dc_blocker(self), output);
@@ -1326,7 +1434,7 @@ fn crtract_synthesize_purr_into(self, num_samples, purr_f0, out) {
     var q = crtract_noise_scale(sr);   # ADR-0014
     #ifdef PRANI_F32
     # ADR-0010 (2.3.2, audit B4): the phase accumulates in f64, as the subharmonic's.
-    var ph64 = pr_to64(CreatureTract_phase(self));
+    var ph64 = crtract_phase64(self);
     var inc64 = f64_div(pr_to64(purr_f0), pr_to64(sr));
     #endif
     var output = out;
@@ -1363,7 +1471,7 @@ fn crtract_synthesize_purr_into(self, num_samples, purr_f0, out) {
         i = i + 1;
     }
     #ifdef PRANI_F32
-    CreatureTract_set_phase(self, pr_of64(ph64));
+    crtract_store_phase64(self, ph64);
     #endif
     dcblocker_process_buffer(CreatureTract_dc_blocker(self), output);
     return output;
@@ -1373,8 +1481,9 @@ fn crtract_synthesize_purr_into(self, num_samples, purr_f0, out) {
 # Blends species-default formants toward `target` by `blend` (clamped [0,1]);
 # `target` / `target_bw` are 3-slot vecs (F1-F3 / B1-B3). At blend=0 uses the
 # species defaults, at blend=1 uses `target`. Each blended formant is kept in band
-# (crtract_in_band), as crtract_new's are. Returns PRANI_ERR_NONE or a negative
-# svara error mapped through prani.
+# (crtract_in_band), as crtract_new's are, and what rings in the tract rings on
+# (crtract_shape). Returns PRANI_ERR_NONE or a negative svara error mapped through
+# prani.
 fn crtract_set_formant_blend(self, target, target_bw, blend) {
     if (self <= 0) { return prani_handle_code(self, PRANI_ERR_INVALID_TRACT); }   # ADR-0008
     if (target <= 0) { return prani_handle_code(target, PRANI_ERR_INVALID_VOCALIZATION); }   # ADR-0008
@@ -1397,34 +1506,9 @@ fn crtract_set_formant_blend(self, target, target_bw, blend) {
     var bb1 = pr_add(b1, pr_mul(pr_sub(vec_get(target_bw, 1), b1), bl));
     var bb2 = pr_add(b2, pr_mul(pr_sub(vec_get(target_bw, 2), b2), bl));
 
-    # 2.2.0: the target is a stack SvVowelTarget (ten f64s, 80 bytes; the size is
-    # pinned in tests/tract.tcyr) filled by svara_vowel_target_set. Through 2.1.2
-    # this was svara_vowel_target_with_bandwidths, which allocated a target svara
-    # never checks on EVERY call -- once per 20 ms block for each vocalization
-    # with a formant transition and for every syringeal block -- and the bump arena
-    # kept each one. svara_tract_set_formants_from_target copies the values out,
-    # so nothing holds the pointer past this call, and the two forms share one
-    # implementation in svara, so the formants are the same bits.
-    var vt[80];
-    var ny = pr_mul(CreatureTract_sample_rate(self), PR_HALF);
-    var bf0p = crtract_in_band(bf0, 0, ny);     # audit D3, 2.3.2
-    var bf1p = crtract_in_band(bf1, bf0p, ny);
-    var bf2p = crtract_in_band(bf2, bf1p, ny);
-    var bf3e = crtract_in_band(pr_mul(bf2, PR_TR_1_3), bf2p, ny);   # audit B2 (ADR-0009)
-    var bf4e = crtract_in_band(pr_mul(bf2, PR_TR_1_5), bf3e, ny);
-    var bsr = CreatureTract_sample_rate(self);
-    var bw0 = crtract_bw64(bb0, bf0p, bsr);   # ADR-0015
-    var bw1 = crtract_bw64(bb1, bf1p, bsr);
-    var bw2 = crtract_bw64(bb2, bf2p, bsr);
-    var bw3 = crtract_bw64(pr_mul(bb2, PR_TR_1_2), bf3e, bsr);
-    var bw4 = crtract_bw64(pr_mul(bb2, PR_TR_1_4), bf4e, bsr);
-    var vowel = svara_vowel_target_set(&vt,
-      pr_to64(bf0p), pr_to64(bf1p), pr_to64(bf2p), pr_to64(bf3e), pr_to64(bf4e), bw0, bw1, bw2, bw3, bw4);
     # Rust used `.map_err(Into::into)` -- propagate svara error through prani.
-    var tract = CreatureTract_tract(self);
-    var rc = svara_tract_set_formants_from_target(tract, vowel);
-    if (svara_is_err(rc) == 1) { return prani_from_svara(rc); }
-    return prani_from_svara(crtract_place_amps(tract, bf0, bf1, bf2, bb0, bb1, bb2, ny));   # ADR-0013
+    return prani_from_svara(crtract_shape(CreatureTract_tract(self), CreatureTract_sample_rate(self),
+        bf0, bf1, bf2, bb0, bb1, bb2));
 }
 
 # apply_spectral_tilt(samples, tilt_db, sample_rate) -- static; first-order
@@ -1481,11 +1565,31 @@ fn crtract_apply_spectral_tilt_from(samples, tilt_db, sample_rate, state) {
 }
 
 # reset -- CreatureTract::reset. Clears the svara tract state, phase, and the
-# DC blocker memory.
+# DC blocker memory, and since 2.4.1 the two tones' phases and the source, which the
+# next voiced render then starts (ADR-0016).
 fn crtract_reset(self) {
     if (self <= 0) { return 0; }   # ADR-0008
     svara_tract_reset(CreatureTract_tract(self));
     CreatureTract_set_phase(self, 0);
     CreatureTract_set_clock(self, 0);
+    CreatureTract_set_sounding(self, 0);
+    CreatureTract_set_tone1(self, 0);
+    CreatureTract_set_tone2(self, 0);
     dcblocker_reset(CreatureTract_dc_blocker(self));
+}
+
+# crtract_restart(self) -- put a tract where crtract_new(its params, its rate) leaves one,
+# in the storage it has (2.4.1): silent, its mouth in the species' own place, its source
+# not begun and its generator at the species' seed, where crtract_reset, as the Rust's,
+# leaves the generator, the formants and a snake's filter as they are. Returns
+# PRANI_ERR_NONE or a negative PRANI_ERR_*.
+fn crtract_restart(self) {
+    if (self <= 0) { return prani_handle_code(self, PRANI_ERR_INVALID_TRACT); }   # ADR-0008
+    var params = CreatureTract_params(self);
+    crtract_reset(self);
+    prani_rng_seed(CreatureTract_rng(self), species_params_resonance_seed(params));
+    if (CreatureTract_noise_filter(self) != 0) { filter_biquad_reset(CreatureTract_noise_filter(self)); }
+    return prani_from_svara(crtract_shape(CreatureTract_tract(self), CreatureTract_sample_rate(self),
+        SpeciesParams_formant0(params), SpeciesParams_formant1(params), SpeciesParams_formant2(params),
+        SpeciesParams_bandwidth0(params), SpeciesParams_bandwidth1(params), SpeciesParams_bandwidth2(params)));
 }

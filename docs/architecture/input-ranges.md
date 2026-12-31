@@ -407,6 +407,7 @@ column, and every row of the second but `+5` for each derived type.
 | `stream_new` | `duration` | finite and >= 0 seconds (ZERO IS VALID) | `PRANI_ERR_INVALID_VOCALIZATION` |
 | `stream_new` | `duration * duration_scale * sample_rate (the derived sample count)` | [0, 2^53] == [0, 9007199254740992] | `PRANI_ERR_INVALID_VOCALIZATION` |
 | `stream_new` | `f0 / effort_amp / spectral_tilt (the voice snapshots)` | all three finite | `PRANI_ERR_INVALID_SPECIES` |
+| `stream_new` | `the pitches a call adds: 1.78 x f0 of a canid's howl or whine, 0.5 x f0 of a species with a subharmonic` (2.4.1, ADR-0018; `crvoice_vocalize_with_intent` since 2.3.2) | below sample_rate / 2 (ADR-0011) | `PRANI_ERR_INVALID_TRACT` |
 | `stream_fill_buffer` | `self, buffer (handles)` | both > 0 | `0 written, stream NOT retired` |
 | `stream_fill_buffer` | `contour (point-of-use, derived from f0)` | finite | `0 written + stream retired (ADR-0003's arm verbatim)` |
 | `stream_next_block` | `self (handle)` | > 0 | `PRANI_ERR_INVALID_VOCALIZATION` |
@@ -445,6 +446,7 @@ column, and every row of the second but `+5` for each derived type.
 | `crtract_apply_spectral_tilt` | `tilt_db` | finite | `PRANI_ERR_INVALID_TRACT` |
 | `crtract_apply_spectral_tilt` | `sample_rate` (2.3.2, ADR-0014; read only when the tilt is applied) | finite and > 0 | `PRANI_ERR_INVALID_TRACT` |
 | `crtract_from_json_str` | `phase` | [0, 1] inclusive | `PRANI_ERR_INVALID_TRACT` |
+| `crtract_from_json_str` | `tone1, tone2` (2.4.1, ADR-0016; optional, 0 when absent) | [0, 1] inclusive, as f64 bits | `PRANI_ERR_INVALID_TRACT` |
 | `crtract_from_json_str` | `dcb_x_prev, dcb_y_prev` | finite | `PRANI_ERR_INVALID_TRACT` |
 | `crtract_from_json_str` | `dcb_r` | [0, 1) -- non-negative and strictly less than 1 | `PRANI_ERR_INVALID_TRACT` |
 | `crtract_from_json_str` | `params (nested SpeciesParams node)` | propagates species.cyr's own 2.0.5 verdict | `propagated (PRANI_ERR_INVALID_SPECIES from species.cyr)` |
@@ -484,10 +486,11 @@ column, and every row of the second but `+5` for each derived type.
 | `crvoice_synthesize_cat_purr` | `sample_rate` | finite and > 0 | `PRANI_ERR_INVALID_TRACT` |
 | `crvoice_synthesize_cat_purr` | `num_samples` | [0, VEC_CAP_MAX] (zero is VALID) | `PRANI_ERR_INVALID_VOCALIZATION` |
 | `crvoice_synthesize_cat_purr` | `self's size_scale` | finite and > 0 | `PRANI_ERR_INVALID_SPECIES` |
-| `crvoice_apply_nasal_antiformant` | `iteration bound nasal_len (LIVE CRASH)` | min(nasal_len, len), clamped in f64 before the f64_to, and since 2.3.2 bounded again in integers after it (in f32, pr_from(len) can round up past 2^24; audit B2) | `n/a -- parity repair, not a rejection` |
+| `crvoice_apply_nasal_antiformant` | `iteration bound nasal_len (LIVE CRASH)` | min(nasal_len, len), in integers since 2.4.1 (clamped in f64 before the f64_to until then, and since 2.3.2 again after it: in f32, pr_from(len) can round up past 2^24; audit B2) | `n/a -- parity repair, not a rejection` |
 | `crvoice_apply_nasal_antiformant` | `sample_rate` | finite and > 0 | `PRANI_ERR_INVALID_TRACT` |
 | `crvoice_apply_nasal_antiformant` | `nasal_fraction` | finite and >= 0 | `PRANI_ERR_INVALID_VOCALIZATION` |
 | `crvoice_apply_am_pattern` | `sample_rate` | finite and > 0 | `PRANI_ERR_INVALID_TRACT` |
+| `crvoice_apply_nasal_antiformant_from`, `crvoice_apply_am_pattern_from` (2.4.1) | `sample_rate` | finite and > 0; the second reads it for a trill only | `PRANI_ERR_INVALID_TRACT` |
 | `crvoice_from_json_str` | `species` | integer in [0, PRANI_SP_COUNT) | `PRANI_ERR_INVALID_SPECIES` |
 | `crvoice_from_json_str` | `params (all 16 nested SpeciesParams fields, via crvoice_params_in_range)` | the same table as the vocalize guard above -- ONE helper serves both call sites so the deserializer's gate and the point-of-use gate cannot drift apart | `PRANI_ERR_INVALID_SPECIES` |
 | `crvoice_from_json_str` | `f0_offset` | [-(f0_max - f0_min), +(f0_max - f0_min)], read off the params just validated | `PRANI_ERR_INVALID_SPECIES` |
@@ -618,7 +621,7 @@ function that consumes it checks the voice's own derived values.
 - stream_is_finished / stream_total_samples / stream_samples_rendered: pure accessors with no error channel. Returning 0 or 1 for a null handle is exactly the 'fabricated plausible answer' ADR-0001 forbids - a host cannot tell it from a real empty stream. The FFI already null-checks at its own boundary (prani_ffi_stream_is_finished returns 1 for null, matching the Rust None arm), and a real fix is 2.2.0's constructor-contract work. Unchanged from today, where they also deref.
 - sample_rate upper bound: none. svara owns tract-side validation (ADR-0001) and the total-samples range already bounds the only arithmetic in this module that a huge rate can break. Inventing a ceiling here would be a constant derived from a dependency, which is what ADR-0001 rejected.
 - block_size upper bound: none - it is clamped to `remaining`, which stream_new bounded at 2^53. Asserted with block_size 100000 clamping to the remaining 2205.
-- purr_f0 in the cat-purr path: f64_clamp(27.0, 20.0, 35.0) over module constants, no caller input reaches it.
+- purr_f0 in the cat-purr path: clamp(27.0 / size_scale, 20.0, 35.0) (2.4.1; through 2.4.0 the stream left the size out). The clamp bounds any size, and a NaN one is refused with the f0 that it makes.
 - t inside stream_fill_buffer: computed as f64_from(rendered) / f64_from(max(total,1)), both bounded i64s, so it is finite by construction. Only the contour it feeds needed the point-of-use guard.
 
 **`src/tract.cyr`**

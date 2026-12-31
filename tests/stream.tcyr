@@ -267,8 +267,8 @@ assert_eq(t_all_finite(batch), 1, "batch output all finite");
 
 # ================================================================
 test_group("full drain -- the host's buffer size does not change what a stream renders");
-# 2.2.1 (ADR-0009, audit B3): a stream renders fixed 20 ms blocks on its own
-# timeline and serves the host from them, with the tilt filter's state carried
+# 2.2.1 (ADR-0009, audit B3): a stream renders fixed blocks (20 ms then, 5 ms since
+# 2.4.1) on its own timeline and serves the host from them, with the tilt filter's state carried
 # between blocks. So one 22050-sample fill and the 512-sample drain above must be
 # the SAME samples. Through 2.2.0 they differed: the contour was sampled once per
 # fill, a single fill rendered the whole call at t = 0, and the tilt lowpass
@@ -301,52 +301,186 @@ while (oi < 22050) {
     oi = oi + 1;
 }
 assert_eq(vec_len(s3out), 22050, "control: a 333-sample drain delivers the whole stream too");
-assert_eq(s3diff, 0, "and is bit-identical, at a size that never lines up with a 20 ms block");
-# What the stream renders, rebuilt from public pieces: the voice's tract, 20 ms
-# blocks, each at the contour f0 and boundary boost of its own START, the tilt
-# lowpass carried from block to block, then the amplitude. Bit-exact agreement
-# pins all three; zero crossings, tried first, do not track pitch here, because
-# wolf F1 sits on f0.
-var rf_v = crvoice_new(PRANI_SP_WOLF);
-var rf_mods = prani_intent_modifiers(PRANI_INTENT_SOCIAL);
-var rf_t = crtract_new(crvoice_clone_params(CreatureVoice_params(rf_v)), T_SR);
-var rf_f0 = pr_mul(crvoice_effective_f0(rf_v), IntentModifiers_pitch_scale(rf_mods));
-# effort_amp = 0.3 + effort * 1.2, computed as the stream computes it (0.9 written
-# as a literal is one ulp away from that sum).
-var TL_STRE_324_0 = pr_of64(0x3FD3333333333333);
-var rf_eamp = pr_add(TL_STRE_324_0, pr_mul(CreatureVoice_vocal_effort(rf_v), pr_of64(0x3FF3333333333333)));
-var rf_amp = pr_mul(IntentModifiers_amplitude_scale(rf_mods), rf_eamp);
-var rf_tilt = pr_add(SpeciesParams_spectral_tilt(CreatureVoice_params(rf_v)),
-  crvoice_vocalization_spectral_offset(PRANI_VOC_HOWL));
-var rf_opt = crtract_options_default();
-var rf_blk = vec_new();
-var rf_cell = prani_alloc(8);
-store64(rf_cell, 0);
-var rf_start = 0;
-var rf_bad = 0;
-while (rf_start < 22050) {
-    var rf_n = 882;
-    if (22050 - rf_start < rf_n) { rf_n = 22050 - rf_start; }
-    var rf_tt = pr_div(pr_from(rf_start), pr_from(22050));
-    var rf_cf = stream_pitch_contour_at(PRANI_VOC_HOWL, rf_f0, rf_tt);
-    var rf_boost = PR_ONE;
-    if (pr_lt(rf_tt, pr_of64(0x3FB999999999999A)) == 1) {
-        rf_boost = pr_add(PR_ONE, pr_mul(pr_sub(PR_ONE, pr_div(rf_tt, pr_of64(0x3FB999999999999A))), PR_HALF));
-    } elif (pr_gt(rf_tt, pr_of64(0x3FEB333333333333)) == 1) {
-        var TL_STRE_343_0 = pr_of64(0x3FEB333333333333);
-        rf_boost = pr_add(PR_ONE, pr_mul(pr_div(pr_sub(rf_tt, TL_STRE_343_0), pr_of64(0x3FC3333333333333)), PR_HALF));
+assert_eq(s3diff, 0, "and is bit-identical, at a size that never lines up with a block");
+
+# ================================================================
+test_group("2.4.1 a stream is the whole call (ADR-0018)");
+# What a call is, rebuilt from public pieces as crvoice_vocalize_with_intent made it
+# through 2.4.0: the voice's tract in blocks, each at the pitch contour, the mouth and
+# the boundary boost of its own START, and then every layer over the whole buffer at
+# once. The stream makes the same block by block, with each layer's state carried, so
+# bit-exact agreement pins the order, the carrying and every one of them. Two things
+# are the stream's own: blocks of 5 ms (ADR-0016), and the voice's level, which is read
+# off the stream here and held to its meaning in tests/calls.tcyr (ADR-0017).
+var T_BIG_F0 = t_per(0x7fee42d130773b76, 0x7F7FFFFF);   # 1.7e308, or f32::MAX: x 1.2 is +inf
+# rf_call(v, voc, intent, sr, dur, level) -- that call, or its error.
+fn rf_call(v, voc, intent, sr, dur, level) {
+    var C_01 = pr_of64(0x3FB999999999999A);      # 0.1
+    var C_015 = pr_of64(0x3FC3333333333333);     # 0.15
+    var C_085 = pr_of64(0x3FEB333333333333);     # 0.85
+    var C_03 = pr_of64(0x3FD3333333333333);      # 0.3
+    var sp = crvoice_species(v);
+    var p = CreatureVoice_params(v);
+    var mods = prani_intent_modifiers(intent);
+    var f0 = pr_mul(crvoice_effective_f0(v), IntentModifiers_pitch_scale(mods));
+    var total = pr_to(pr_mul(pr_mul(dur, IntentModifiers_duration_scale(mods)), sr));
+    var effort = CreatureVoice_vocal_effort(v);
+    # effort_amp = 0.3 + effort * 1.2, computed as prani computes it (0.9 written as a
+    # literal is one ulp away from that sum).
+    var eamp = pr_add(C_03, pr_mul(effort, pr_of64(0x3FF3333333333333)));
+    var amp = pr_mul(pr_mul(IntentModifiers_amplitude_scale(mods), eamp), PR_ST_OUT_GAIN);
+    var out = vec_new();
+    if ((sp == PRANI_SP_CAT) & (voc == PRANI_VOC_PURR)) {
+        var pf = pr_clamp(pr_div(pr_from(27), CreatureVoice_size_scale(v)), pr_from(20), pr_from(35));
+        out = crtract_synthesize_purr(crtract_new(p, sr), total, pf);
+        if (prani_is_err(out) == 1) { return out; }
+        prani_vec_scale(out, level);
+        prani_vec_scale(out, amp);
+        crvoice_apply_vocalization_envelope(out, voc, sr);
+        return out;
     }
-    SynthesisOptions_set_perturbation_scale(rf_opt, pr_add(rf_boost, IntentModifiers_urgency(rf_mods)));
-    crtract_synthesize_into(rf_t, rf_cf, rf_n, rf_opt, rf_blk);
-    crtract_apply_spectral_tilt_from(rf_blk, rf_tilt, T_SR, rf_cell);
-    var rf_i = 0;
-    while (rf_i < rf_n) {
-        if (pr_mul(vec_get(rf_blk, rf_i), rf_amp) != vec_get(obuf, rf_start + rf_i)) { rf_bad = rf_bad + 1; }
-        rf_i = rf_i + 1;
+    var tp = crvoice_clone_params(p);
+    var delta = pr_mul(pr_abs(pr_sub(effort, PR_HALF)), C_03);
+    SpeciesParams_set_breathiness(tp, pr_clamp(pr_add(SpeciesParams_breathiness(p), delta), 0, PR_ONE));
+    var t = crtract_new(tp, sr);
+    var contour = crvoice_pitch_contour(voc, f0);
+    var mouth = crvoice_formant_transition_contour(voc, sp);
+    var o = crtract_options_default();
+    var size = pr_to(pr_mul(sr, pr_of64(0x3F747AE147AE147B)));   # 0.005 s
+    while (vec_len(out) < total) {
+        var n = total - vec_len(out);
+        if (n > size) { n = size; }
+        var at = pr_div(pr_from(vec_len(out)), pr_from(total));
+        var bf0 = crvoice_pitch_contour_f0_at(contour, at);
+        var fm = vec_new();
+        var bw = vec_new();
+        if (mouth != 0) {
+            var fb = crvoice_formant_transition_at(mouth, at);
+            vec_push(fm, FormantBlend_f0(fb)); vec_push(fm, FormantBlend_f1(fb)); vec_push(fm, FormantBlend_f2(fb));
+            vec_push(bw, FormantBlend_b0(fb)); vec_push(bw, FormantBlend_b1(fb)); vec_push(bw, FormantBlend_b2(fb));
+            if (crtract_set_formant_blend(t, fm, bw, FormantBlend_blend(fb)) < 0) { return PRANI_ERR_SVARA; }
+        }
+        if (SpeciesParams_apparatus(p) == PRANI_APP_SYRINGEAL) {
+            var F1 = SpeciesParams_formant0(p);
+            vec_push(fm, pr_add(F1, pr_mul(pr_sub(bf0, F1), pr_of64(0x3FD999999999999A))));   # 40% to the pitch
+            vec_push(fm, SpeciesParams_formant1(p));
+            vec_push(fm, SpeciesParams_formant2(p));
+            vec_push(bw, SpeciesParams_bandwidth0(p));
+            vec_push(bw, SpeciesParams_bandwidth1(p));
+            vec_push(bw, SpeciesParams_bandwidth2(p));
+            if (crtract_set_formant_blend(t, fm, bw, PR_ONE) < 0) { return PRANI_ERR_SVARA; }
+        }
+        var boost = PR_ONE;
+        if (pr_lt(at, C_01)) {
+            boost = pr_add(PR_ONE, pr_mul(pr_sub(PR_ONE, pr_div(at, C_01)), PR_HALF));
+        } elif (pr_gt(at, C_085)) {
+            boost = pr_add(PR_ONE, pr_mul(pr_div(pr_sub(at, C_085), C_015), PR_HALF));
+        }
+        SynthesisOptions_set_perturbation_scale(o, pr_add(boost, IntentModifiers_urgency(mods)));
+        var b = crtract_synthesize(t, bf0, n, o);
+        if (prani_is_err(b) == 1) { return b; }
+        prani_vec_extend(out, b);
     }
-    rf_start = rf_start + rf_n;
+    prani_vec_scale(out, level);
+    var seed = SpeciesParams_resonance_seed(p);
+    if (crvoice_species_has_subharmonics(sp) == 1) {
+        crvoice_add_subharmonics(out, 0, total, pr_mul(f0, PR_HALF), prani_rng_new(seed + 0xCA05), sr);
+    }
+    if (sp == PRANI_SP_DRAGON) {
+        crvoice_add_fire_breath(out, 0, total, pr_mul(SpeciesParams_breathiness(p), pr_of64(0x3FD999999999999A)),
+          prani_rng_new(seed + 0xF12E), sr);
+    }
+    if ((crvoice_species_is_canid(sp) == 1) & (crvoice_voc_is_howl_or_whine(voc) == 1)) {
+        crvoice_add_second_voice(out, 0, total, pr_mul(f0, pr_of64(0x3FFC7AE147AE147B)), sr);   # 1.78
+    }
+    var nasal = crvoice_nasal_phase_fraction(voc, sp);
+    if (pr_ge(nasal, 0)) { crvoice_apply_nasal_antiformant(out, sr, nasal); }
+    crvoice_apply_am_pattern(out, voc, sr);
+    var tilt = pr_add(pr_add(SpeciesParams_spectral_tilt(p), crvoice_vocalization_spectral_offset(voc)),
+      pr_mul(pr_sub(effort, PR_HALF), pr_from(6)));
+    crtract_apply_spectral_tilt(out, tilt, sr);
+    prani_vec_scale(out, amp);
+    crvoice_apply_vocalization_envelope(out, voc, sr);
+    return out;
 }
-assert_eq(rf_bad, 0, "the stream is its voice's tract in 20 ms blocks, contour per block, tilt carried");
+# rf_drain(st, n) -- a stream, filled n samples at a time as a host would.
+fn rf_drain(st, n) {
+    var got = vec_new();
+    var host = vec_new();
+    prani_vec_push_zeros(host, n);
+    while (stream_is_finished(st) == 0) {
+        var w = stream_fill_buffer(st, host);
+        if (w == 0) { return stream_last_error(st); }
+        var i = 0;
+        while (i < w) { vec_push(got, vec_get(host, i)); i = i + 1; }
+    }
+    return got;
+}
+# rf_same(a, b) -- 1 iff two renders hold the same bits.
+fn rf_same(a, b) {
+    if (prani_is_err(a) == 1) { return 0; }
+    if (prani_is_err(b) == 1) { return 0; }
+    if (vec_len(a) != vec_len(b)) { return 0; }
+    var i = 0;
+    while (i < vec_len(a)) {
+        if (vec_get(a, i) != vec_get(b, i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+# Every species with every call, the seven intents, three efforts and four sizes taking
+# turns, so that each layer meets each. What a species cannot do is refused alike.
+var rf_calls = 0;
+var rf_whole = 0;
+var rf_pieces = 0;
+var rf_refused = 0;
+var rf_sr = pr_from(48000);
+var rf_dur = pr_of64(0x3FCAE147AE147AE1);      # 0.21 s
+var rf_sp = 0;
+while (rf_sp < PRANI_SP_COUNT) {
+    var rf_voc = 0;
+    while (rf_voc < PRANI_VOC_COUNT) {
+        var rf_it = (rf_sp + rf_voc) % PRANI_INTENT_COUNT;
+        var rf_v = crvoice_with_vocal_effort(crvoice_new(rf_sp), pr_mul(pr_from(rf_voc % 3), PR_HALF));
+        rf_v = crvoice_with_size(rf_v, pr_mul(pr_from(3 + rf_sp % 4), pr_of64(0x3FD0000000000000)));
+        var rf_all = crvoice_vocalize_with_intent(rf_v, rf_voc, rf_it, rf_sr, rf_dur);
+        var rf_st = stream_new(rf_v, rf_voc, rf_it, rf_sr, rf_dur);
+        if (species_supports_vocalization(rf_sp, rf_voc) == 0) {
+            rf_refused = rf_refused + ((rf_all == PRANI_ERR_INVALID_VOCALIZATION) & (rf_st == rf_all));
+        } else {
+            rf_calls = rf_calls + 1;
+            var rf_ref = rf_call(rf_v, rf_voc, rf_it, rf_sr, rf_dur, SynthStream_level(rf_st));
+            rf_whole = rf_whole + rf_same(rf_ref, rf_all);
+            rf_pieces = rf_pieces + rf_same(rf_drain(rf_st, 100 + 37 * rf_voc), rf_all);
+        }
+        rf_voc = rf_voc + 1;
+    }
+    rf_sp = rf_sp + 1;
+}
+assert_eq(rf_calls, 127, "control: every pair a species supports");
+assert_eq(rf_whole, rf_calls, "each call is its public pieces put together, bit for bit");
+assert_eq(rf_pieces, rf_calls, "and its stream, in the host's buffers, is that call, bit for bit");
+assert_eq(rf_refused, PRANI_SP_COUNT * PRANI_VOC_COUNT - rf_calls, "and refuses what the call refuses");
+# stream_drain gives what is left, whatever a host has had: 333 samples end inside a block.
+var dr_all = crvoice_vocalize(crvoice_new(PRANI_SP_DRAGON), PRANI_VOC_ROAR, T_SR, T_0_1);
+var dr_st = stream_new(crvoice_new(PRANI_SP_DRAGON), PRANI_VOC_ROAR, PRANI_INTENT_IDLE, T_SR, T_0_1);
+var dr_got = stream_next_block(dr_st, 333);
+prani_vec_extend(dr_got, stream_drain(dr_st));
+assert_eq(vec_len(dr_got), 4410, "control: 333 samples and the rest are the stream");
+assert_eq(rf_same(dr_got, dr_all), 1, "and the call, bit for bit");
+assert_eq(stream_is_finished(dr_st), 1, "a drained stream is finished");
+assert_eq(vec_len(stream_drain(dr_st)), 0, "and has nothing left");
+var dr_bad = stream_new(crvoice_new(PRANI_SP_WOLF), PRANI_VOC_BARK, PRANI_INTENT_IDLE, T_SR, T_0_1);
+SynthStream_set_f0(dr_bad, T_BIG_F0);
+assert_eq(stream_drain(dr_bad), PRANI_ERR_SYNTHESIS_FAILED, "one that fails says why, as a fill's last error does");
+assert_eq(stream_is_finished(dr_bad), 1, "and is retired (ADR-0003)");
+assert_eq(stream_drain(dr_bad), PRANI_ERR_SYNTHESIS_FAILED, "and says so again");
+assert_eq(stream_drain(PRANI_ERR_ALLOC), PRANI_ERR_ALLOC, "an error handle is passed back");
+# A canid's second voice is 1.78 times its pitch: 712 Hz, past 1.3 kHz's Nyquist.
+assert_eq(stream_new(crvoice_new(PRANI_SP_WOLF), PRANI_VOC_HOWL, PRANI_INTENT_IDLE, pr_from(1300), T_0_1),
+  PRANI_ERR_INVALID_TRACT, "a rate with no room for a layer's own pitch is stream_new's to report");
+assert_eq(crvoice_vocalize(crvoice_new(PRANI_SP_WOLF), PRANI_VOC_HOWL, pr_from(1300), T_0_1), PRANI_ERR_INVALID_TRACT,
+  "as it is the whole call's");
 
 # ================================================================
 test_group("stream_finishes -- Wolf BARK drained by next_block (oracle case)");
@@ -679,7 +813,7 @@ assert_eq(a_fill, 0, "a fill allocates nothing, the first one included");
 assert_eq(a_b1 - a_b0, 0, "nor do ten of them together: the average above hides no remainder");
 assert_eq(stream_samples_rendered(a_st), 5120, "control: the ten fills rendered 5120 samples");
 # stream_new is where they went: the block at its full length, and the glottal source.
-assert_eq(vec_cap(SynthStream_block(a_st)), 882, "the block vec holds one 20 ms block, exactly");
+assert_eq(vec_cap(SynthStream_block(a_st)), 220, "the block vec holds one 5 ms block, exactly");
 var a_new = stream_new(crvoice_new(PRANI_SP_WOLF), PRANI_VOC_HOWL, PRANI_INTENT_IDLE, T_SR, T_1_0);
 var a_g = CreatureTract_glottal(SynthStream_tract(a_new));
 assert_neq(a_g, 0, "the tract has a glottal source before any fill");

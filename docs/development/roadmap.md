@@ -64,8 +64,9 @@
 Each is deliberately left alone, with the condition that would change that.
 
 - **Two duplications held at two instances.** `crtract_synthesize_stridulatory`'s bee
-  branch is byte-identical to `crtract_synthesize_vibratile`, and the `boundary_boost`
-  block is duplicated between `voice.cyr` and `stream.cyr`. CLAUDE.md waits for the
+  branch is byte-identical to `crtract_synthesize_vibratile`, and the pitch contours'
+  tables are in `voice.cyr` (`crvoice_pitch_contour`, which nothing in `src/` calls since
+  2.4.1) and in `stream.cyr`, whose suites hold one to the other. CLAUDE.md waits for the
   third instance. **Extract on the third, not before.**
 - **ADR-0003's retirement rule.** A failed fill retires the stream; 2.2.0 kept that
   for a refused allocation, because the bump arena frees nothing, so a refusal is not

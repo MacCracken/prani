@@ -546,7 +546,9 @@ test_group("refused: crvoice_vocalize, every species x every vocalization it sup
 assert_gte(vz_cases, 100, "control: the sweep covers every supported pair (127 at 2.2.0)");
 # measured 2.3.1: the songbird's 12 pairs, the raptor's 6 (its second syrinx source,
 # 1.498 x f0, passes 4 kHz) and the cricket's 3, every one of which aliased at 8 kHz.
-assert_eq(vz_at16, 21, "the pairs whose song 8 kHz cannot hold are swept at 16 kHz");
+# 2.4.1: and a raptor's roar and rumble, which rise to 1.2 x f0 between the 20 ms at which
+# this short a call was looked at before (ADR-0016). A longer one was refused already.
+assert_eq(vz_at16, 23, "the pairs whose song 8 kHz cannot hold are swept at 16 kHz");
 assert_gte(vz_requests, vz_cases * 8, "control: and each makes a real number of allocations");
 assert_eq(vz_reported, 2 * vz_requests, "every refusal in every pair is PRANI_ERR_ALLOC");
 assert_eq(vz_controls, vz_cases, "control: one past the last request gives the unrefused samples, bit for bit");

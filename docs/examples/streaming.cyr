@@ -235,17 +235,14 @@ fn main() {
         line("  MATCH -- draining a stream yields exactly the one-shot length");
     }
     say("  peak |sample|    "); fmt_float(pr_to64(ex_peak_abs(batch)), 6); line("  (one-shot)");
-    # The LENGTH is the contract the two share, and the only one. The one-shot
-    # path runs a post chain the stream does not (subharmonics, biphonation,
-    # nasal anti-formant, AM, envelope), so the two are not sample-for-sample
-    # substitutes -- pick streaming for latency, not for identical audio.
-    say("  differing samples "); fmt_int(ex_count_diffs(acc, batch));
-    say(" of "); fmt_int(total); line("  <- expected: different post chains");
-    say("  The two peaks above are the practical consequence: the streamed peak is ");
-    fmt_float(pr_to64(pr_div(ex_peak_abs(acc), ex_peak_abs(batch))), 2); line("x");
-    line("  the one-shot's, because the one-shot envelope and AM stages never run on");
-    line("  it. A host swapping one path for the other has to re-gain, not just");
-    line("  re-buffer.");
+    # A stream is the whole call (2.4.1, ADR-0018): the one-shot path drains one.
+    # Through 2.4.0 the length was all that the two shared.
+    var bdiff = ex_count_diffs(acc, batch);
+    say("  differing samples "); fmt_int(bdiff); say(" of "); fmt_int(total); nl();
+    expect_eq(bdiff, 0, "a stream's samples are the one-shot's, to the last bit");
+    line("  So pick streaming for latency: a host hears the same call either way.");
+    line("  stream_new does what takes long, the tract and the voice's level (some");
+    line("  0.6 ms), and a fill then makes only the blocks it hands out.");
     nl();
 
     line("The allocation rule -- Cyrius's arena never frees:");
@@ -263,11 +260,10 @@ fn main() {
     expect_eq(retained_max, 0, "no fill retained a byte, the first one included");
     line("  The loop body above allocates NOTHING: the buffer was allocated once,");
     line("  before the loop, and stream_new built the tract, its glottal source and");
-    line("  the stream's block. prani renders in its own 20 ms blocks (882 samples");
-    line("  here), so a 512-sample fill renders one block or none, and since 2.4.0 a");
-    line("  block restarts the tract's one glottal source where svara used to build");
-    line("  a new one (560 bytes each, retained). A session's memory is what");
-    line("  stream_new takes, however long it plays.");
+    line("  the stream's block. prani renders in its own 5 ms blocks (220 samples");
+    line("  here), so a 512-sample fill renders two or three, all through the");
+    line("  tract's one glottal source. A session's memory is what stream_new");
+    line("  takes, however long it plays.");
     nl();
 
     # CONTROL, so the rule is demonstrated rather than asserted: the identical

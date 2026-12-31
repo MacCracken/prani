@@ -823,9 +823,11 @@ assert_eq(pr_of64(SvGlottalSource_breathiness(xl_gl)), crtract_svara_breathiness
 # ================================================================
 test_group("2.4.0 a tract restarts one glottal source, exactly as if it were new");
 # gs_blocks(sp, fresh) -- three blocks of a species' tract at three pitches and three
-# perturbations, copied into one vec. With `fresh` the tract's source is dropped before
-# each block, so that crtract_glottal_start has to make a new one, which is what every
-# block did through 2.3.3. A source left partly as the last block set it would differ.
+# perturbations, copied into one vec, each from a source at its first sample. With
+# `fresh` the tract's source is dropped before each block, so that crtract_glottal_start
+# has to make a new one, which is what every block did through 2.3.3; without, the one
+# it has is told to begin again. A source left partly as the last block set it would
+# differ. (Through 2.4.0 every block restarted it unasked; the next group has that.)
 fn gs_blocks(sp, fresh) {
     var t = crtract_new(species_params(sp), T_SR);
     var o = crtract_options_new(PR_HALF, 0);
@@ -833,6 +835,7 @@ fn gs_blocks(sp, fresh) {
     var k = 0;
     while (k < 3) {
         if (fresh == 1) { CreatureTract_set_glottal(t, 0); }
+        CreatureTract_set_sounding(t, 0);
         SynthesisOptions_set_perturbation_scale(o, pr_from(k));
         var b = crtract_synthesize(t, pr_from(700 + 300 * k), 441 + k, o);
         if (prani_is_err(b) == 1) { return b; }
@@ -895,9 +898,131 @@ assert_eq(gs_same(crtract_synthesize(ar_t, T_220, 441, gs_o), ar_want), 1,
   "the next render does not depend on that arena");
 
 # ================================================================
+test_group("2.4.1 what sounds in a tract goes on from render to render (ADR-0016)");
+# Through 2.4.0 every render restarted the source, so a voice rendered in blocks, which
+# is how every call is made, was its first block over and over. A render in blocks is
+# now the render in one call, whatever the blocks (ADR-0009): go_blocks(sp, f0, cut)
+# renders 5000 samples at one pitch in blocks of `cut`.
+fn go_blocks(sp, f0, cut) {
+    var t = crtract_new(species_params(sp), T_SR);
+    var o = crtract_options_new(PR_HALF, PR_ONE);
+    var out = vec_new();
+    while (vec_len(out) < 5000) {
+        var n = 5000 - vec_len(out);
+        if (n > cut) { n = cut; }
+        var b = crtract_synthesize(t, pr_from(f0), n, o);
+        if (prani_is_err(b) == 1) { return b; }
+        prani_vec_extend(out, b);
+    }
+    return out;
+}
+var go_w = go_blocks(PRANI_SP_WOLF, 220, 5000);
+assert_eq(vec_len(go_w), 5000, "control: it renders");
+assert_eq(gs_same(go_w, go_blocks(PRANI_SP_WOLF, 220, 220)), 1, "a wolf in 5 ms blocks is the wolf in one");
+assert_eq(gs_same(go_w, go_blocks(PRANI_SP_WOLF, 220, 77)), 1, "and in blocks shorter than its period");
+assert_eq(gs_same(go_blocks(PRANI_SP_LION, 40, 5000), go_blocks(PRANI_SP_LION, 40, 220)), 1,
+  "a lion at 40 Hz too, whose period is five blocks long");
+assert_eq(gs_same(go_blocks(PRANI_SP_CROW, 800, 5000), go_blocks(PRANI_SP_CROW, 800, 220)), 1,
+  "and a crow, through a syrinx's source");
+assert_eq(gs_same(go_blocks(PRANI_SP_SONGBIRD, 3000, 5000), go_blocks(PRANI_SP_SONGBIRD, 3000, 220)), 1,
+  "and a songbird's two tones");
+assert_eq(gs_same(go_w, go_blocks(PRANI_SP_WOLF, 230, 5000)), 0, "control: another pitch is another render");
+# It goes on at the pitch it is given: one period later, a wolf's source that was at
+# 220 Hz has the period of 440, but for the species' jitter of 1.5%.
+var gp_t = crtract_new(species_params(PRANI_SP_WOLF), T_SR);
+var gp_o = crtract_options_new(0, PR_ONE);
+assert_eq(prani_is_err(crtract_synthesize(gp_t, T_220, 1000, gp_o)), 0, "control: it renders at 220 Hz");
+assert_eq(prani_is_err(crtract_synthesize(gp_t, pr_from(440), 1000, gp_o)), 0, "and on at 440");
+var gp_n = svara_glottal_period_samples(CreatureTract_glottal(gp_t));
+assert_eq(f64_lt(f64_abs(f64_sub(gp_n, f64_div(f64_from(44100), f64_from(440)))), F64_TWO), 1,
+  "its period is 440 Hz's, 100.2 samples, within 2");
+# A mouth that moves keeps what rings in it: the bank's delays, two for each resonance
+# and two for its input, and the DC blocker behind it are what they were. Through 2.4.0
+# moving it set them all to 0, which is a click. rg_state(t, out) copies them.
+fn rg_state(t, out) {
+    var filter = SvVocalTract_filter(CreatureTract_tract(t));
+    var bank = SvFormantFilter_bank(filter);
+    vec_truncate(out, 0);
+    var i = 0;
+    while (i < SVARA_MAX_FORMANTS) {
+        vec_push(out, load64(svara_formant_bank_slot(bank, i) + SV_FSLOT_Y1));
+        vec_push(out, load64(svara_formant_bank_slot(bank, i) + SV_FSLOT_Y2));
+        i = i + 1;
+    }
+    vec_push(out, SvFormantBank_xin1(bank));
+    vec_push(out, SvFormantBank_xin2(bank));
+    vec_push(out, SvDcBlocker_x_prev(SvFormantFilter_dc(filter)));
+    vec_push(out, SvDcBlocker_y_prev(SvFormantFilter_dc(filter)));
+    return out;
+}
+# rg_kept(sp, sr) -- render, move the mouth, and see whether all of it rings on. Returns
+# how many of the 14 numbers that are not 0 before are the same after, or -1 when the
+# tract has no other formants than before.
+fn rg_kept(sp, sr) {
+    var t = crtract_new(species_params(sp), sr);
+    var o = crtract_options_default();
+    var b = crtract_synthesize(t, pr_from(400), 700, o);
+    if (prani_is_err(b) == 1) { return b; }
+    var before = rg_state(t, vec_new());
+    var f1 = SvFormant_frequency(vec_get(SvVocalTract_formants(CreatureTract_tract(t)), 0));
+    if (crtract_set_formant_blend(t, fb_t, fb_b, T_0_5) < 0) { return 0; }
+    if (SvFormant_frequency(vec_get(SvVocalTract_formants(CreatureTract_tract(t)), 0)) == f1) { return 0 - 1; }
+    var after = rg_state(t, vec_new());
+    var kept = 0;
+    var i = 0;
+    while (i < vec_len(before)) {
+        if (vec_get(before, i) != 0) { if (vec_get(before, i) == vec_get(after, i)) { kept = kept + 1; } }
+        i = i + 1;
+    }
+    return kept;
+}
+assert_eq(rg_kept(PRANI_SP_WOLF, T_SR), 14, "a wolf's mouth moves and what rings in it rings on");
+assert_eq(rg_kept(PRANI_SP_CAT, pr_from(8000)), 14, "a cat's too, with formants placed in band (ADR-0013)");
+# reset is the beginning again: the source starts anew, and so do a bird's two tones.
+var rs_o = crtract_options_default();
+var rs_t = crtract_new(species_params(PRANI_SP_WOLF), T_SR);
+var rs_a = crtract_synthesize(rs_t, T_220, 500, rs_o);
+crtract_reset(rs_t);
+assert_eq(gs_same(crtract_synthesize(rs_t, T_220, 500, rs_o), rs_a), 1, "after a reset a wolf begins as it did");
+var rs_b = crtract_new(species_params(PRANI_SP_SONGBIRD), T_SR);
+assert_eq(prani_is_err(crtract_synthesize(rs_b, pr_from(3000), 500, rs_o)), 0, "control: a songbird renders");
+assert_eq((CreatureTract_tone1(rs_b) != 0) & (CreatureTract_tone2(rs_b) != 0), 1, "control: and its tones advance");
+crtract_reset(rs_b);
+assert_eq(CreatureTract_tone1(rs_b) | CreatureTract_tone2(rs_b), 0, "a reset puts them back to 0");
+# restart is a new tract in the storage of the old one: every species, after a render of
+# its own and a moved mouth, then the same 1200 samples as a new one, bit for bit.
+fn re_same(sp) {
+    var sr = pr_from(48000);
+    var f0 = pr_from(800);
+    if (sp == PRANI_SP_SONGBIRD) { f0 = pr_from(3000); }
+    var t = crtract_new(species_params(sp), sr);
+    var u = crtract_new(species_params(sp), sr);
+    var o = crtract_options_new(PR_HALF, PR_ONE);
+    if (prani_is_err(crtract_synthesize(t, f0, 700, o)) == 1) { return 0; }
+    if (sp == PRANI_SP_CAT) { if (prani_is_err(crtract_synthesize_purr(t, 700, pr_from(27))) == 1) { return 0; } }
+    if (crtract_set_formant_blend(t, fb_t, fb_b, PR_ONE) < 0) { return 0; }
+    var was = alloc_used();
+    if (crtract_restart(t) != PRANI_ERR_NONE) { return 0; }
+    if (alloc_used() != was) { return 0; }
+    if (sp == PRANI_SP_CAT) {
+        var pt = crtract_synthesize_purr(t, 1200, pr_from(27));
+        if (gs_same(pt, crtract_synthesize_purr(u, 1200, pr_from(27))) == 0) { return 0; }
+    }
+    return gs_same(crtract_synthesize(t, f0, 1200, o), crtract_synthesize(u, f0, 1200, o));
+}
+var re_n = 0;
+var re_sp = 0;
+while (re_sp < PRANI_SP_COUNT) {
+    re_n = re_n + re_same(re_sp);
+    re_sp = re_sp + 1;
+}
+assert_eq(re_n, PRANI_SP_COUNT, "a restarted tract renders what a new one does, for each species, in its storage");
+assert_eq(crtract_restart(PRANI_ERR_ALLOC), PRANI_ERR_ALLOC, "an error handle is passed back");
+
+# ================================================================
 test_group("2.2.0 SvVowelTarget is 80 bytes, the stack target crtract_new and the blend fill");
-# crtract_new and crtract_set_formant_blend build their svara target in a stack
-# `var vt[80]` with svara_vowel_target_set, where they used to have svara allocate
+# crtract_new and crtract_set_formant_blend build their svara target (crtract_shape) in
+# a stack `var vt[80]` with svara_vowel_target_set, where they used to have svara allocate
 # one (unchecked) per call. If svara grows the struct, those writes overrun.
 assert_eq(sizeof(SvVowelTarget), 80, "sizeof(SvVowelTarget) == 80: ten f64s, f1..f5 and b1..b5");
 var vt_t = crtract_new(wolf, T_SR);
@@ -994,8 +1119,9 @@ var tb_sb = crtract_synthesize_stridulatory(tb_s1, pr_from(200), 4000, opts);
 assert_eq(pr_le(tb_diff(tb_sa, tb_sb), TB_TOL), 1, "and the stridulatory path's low-carrier arm");
 # Audit C1, 2.3.2: the syringeal dual source above 2 kHz had no case, and its arm
 # written in f32 time passed every suite while its render at 1000 s was 0.349 off,
-# against a peak of 0.082. At 3000 Hz its second source is 4494 Hz, so both repeat
-# every second too. Measured: 2.9e-8 in f32, 0 in f64.
+# against a peak of 0.082. Since 2.4.1 it does not run on the clock: it adds up a phase
+# for each tone, which the next group holds to the exact one, and here a late clock is
+# seen to change nothing. The late tract gets a clock 1000 s on, as the others do.
 var tb_y0 = crtract_new(species_params(PRANI_SP_SONGBIRD), T_SR);
 var tb_y1 = crtract_new(species_params(PRANI_SP_SONGBIRD), T_SR);
 CreatureTract_set_clock(tb_y1, TB_LATE);
@@ -1032,6 +1158,40 @@ var ph_o = crtract_options_new(PR_HALF, PR_ONE);
 assert_eq(prani_is_err(crtract_synthesize(ph_wo, pr_from(400), PH_N, ph_o)), 0, "control: the subharmonic renders");
 assert_eq(f64_le(ph_off(CreatureTract_phase(ph_wo), 200), PH_TOL), 1,
   "and the subharmonic's (2.3.1's f32 build: 2.5e-3 cycles off)");
+# 2.4.1 (ADR-0016): a syrinx's two tones add up a phase each, f64 in both builds. Ten
+# seconds at 3001 Hz and at 1.498 times that, against the exact phase, which is
+# ((n mod sr) f mod sr) / sr in integers for the first, whose f is whole. The second's
+# is not, and its product is rounded once.
+var ph_sb = crtract_new(species_params(PRANI_SP_SONGBIRD), T_SR);
+assert_eq(prani_is_err(crtract_synthesize(ph_sb, pr_from(3001), PH_N, ph_o)), 0, "control: the two tones render");
+var ph_t1 = f64_div(f64_from(((PH_N % 44100) * 3001) % 44100), f64_from(44100));
+var PH_TOL64 = 0x3DDB7CDFD9D7BDBB;    # 1e-10 of a turn: measured 5.7e-12 and 3.4e-12
+assert_eq(f64_le(f64_abs(f64_sub(CreatureTract_tone1(ph_sb), ph_t1)), PH_TOL64), 1,
+  "a songbird's first tone after 10 s is where it should be");
+var ph_t2 = f64_mul(f64_from(PH_N), f64_div(pr_to64(pr_mul(pr_from(3001), PR_TR_1_498)), f64_from(44100)));
+ph_t2 = f64_sub(ph_t2, f64_floor(ph_t2));
+assert_eq(f64_le(f64_abs(f64_sub(CreatureTract_tone2(ph_sb), ph_t2)), PH_TOL64), 1, "and so is its second");
+# 2.4.1: a phase is rounded for whoever reads it, not for the next render, so a purr in
+# blocks is the purr in one call in the f32 build too. Rounded at each block it reached
+# its pause a sample early or late, and every draw of its noise moved.
+fn pb_purr(cut) {
+    var t = crtract_new(species_params(PRANI_SP_CAT), T_SR);
+    var out = vec_new();
+    while (vec_len(out) < 44100) {
+        var n = 44100 - vec_len(out);
+        if (n > cut) { n = cut; }
+        var b = crtract_synthesize_purr(t, n, pr_from(27));
+        if (prani_is_err(b) == 1) { return b; }
+        prani_vec_extend(out, b);
+    }
+    return out;
+}
+assert_eq(gs_same(pb_purr(44100), pb_purr(220)), 1, "a second of purr in 5 ms blocks is that second in one");
+var pb_t = crtract_new(species_params(PRANI_SP_CAT), T_SR);
+assert_eq(prani_is_err(crtract_synthesize_purr(pb_t, 5000, pr_from(27))), 0, "control: a purr advances the phase");
+CreatureTract_set_phase(pb_t, T_0_5);
+assert_eq(prani_is_err(crtract_synthesize_purr(pb_t, 32, 0)), 0, "control: a purr at 0 Hz holds it");
+assert_eq(CreatureTract_phase(pb_t), T_0_5, "and a phase that is set is the one the next render begins with");
 
 # ================================================================
 test_group("2.3.2 D5 -- the second harmonic is left out past Nyquist, not aliased");

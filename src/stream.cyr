@@ -1,8 +1,15 @@
-# stream.cyr -- pull-based streaming synthesis.
+# stream.cyr -- pull-based streaming synthesis, and the one loop that makes a call.
 # Ports 2.0.3:rust-old/src/stream.rs. A SynthStream wraps a CreatureVoice and
 # yields audio blocks on demand, avoiding the full-buffer allocation of
 # crvoice_vocalize. Suitable for real-time audio callbacks where the block size
 # is determined by the host (Wwise, FMOD, Godot, JACK).
+#
+# THE LOOP (2.4.1, ADR-0018). A stream renders the whole call: the voice with its
+# mouth, brought to one level (ADR-0017), the layers, the notch, the trill, the tilt,
+# the loudness and the envelope, all in stream_render_block, block by block. The Rust's
+# stream had the pitch, the tilt and the loudness only, and vocalize a loop of its own
+# with everything. Now crvoice_vocalize_with_intent plans a stream (stream_plan) and
+# drains it (stream_drain), so a stream's samples are a whole call's, to the last bit.
 #
 # Requires (from the build/test unit, in dependency order): stdlib alloc/vec/
 # math, hisab, goonj, naad, svara, error.cyr, rng.cyr, dsp.cyr, vocalization.cyr,
@@ -35,9 +42,14 @@
 #   stream_new sample_rate      finite and > 0. NO floor of prani's own: svara
 #                               owns the real threshold (~1000 Hz until svara
 #                               3.5.4, >1200 Hz since) and ADR-0001
-#                               forbids restating it, so a 10 Hz stream still
-#                               CONSTRUCTS and fails at the first fill under
-#                               ADR-0003.                    -> INVALID_TRACT
+#                               forbids restating it: a 10 Hz stream passes here
+#                               and is svara's to refuse, when the tract is built
+#                               (2.2.1; at the first fill before).
+#                                                            -> INVALID_TRACT
+#   stream_new layers           a second pitch that the call adds, a canid's 1.78 x f0
+#                               or the subharmonic, must be below Nyquist
+#                               (ADR-0011; a stream has them since 2.4.1).
+#                                                            -> INVALID_TRACT
 #   stream_new duration         finite and >= 0 seconds. Zero is VALID -- the
 #                               oracle's test_zero_duration_synthesis asserts an
 #                               empty buffer, not an error. Negative is rejected
@@ -76,20 +88,6 @@
 #                               f0; the stream's own call site is guarded in
 #                               stream_fill_buffer.
 #
-# tract field: lazily initialized. Starts as 0 (== None sentinel); the first
-# stream_fill_buffer builds it via crtract_new (Option::get_or_insert_with).
-#
-# EQUIVALENT-RESULT SIMPLIFICATION (fill_buffer): the Rust code copies the fresh
-# synthesized block into buffer[..to_render], THEN applies the spectral-tilt
-# lowpass and per-sample amplitude to buffer[..to_render]. Since the tilt filter
-# and amplitude scale are pointwise/sequential over exactly the same to_render
-# fresh samples (buffer beyond to_render is untouched by both, and the block's
-# leading to_render samples are identical to what gets copied), applying tilt+amp
-# to the BLOCK vec first and then copying block[0..to_render] into
-# buffer[0..to_render] yields bit-identical results. The port does the latter so
-# the tilt/amp helpers operate on the whole block vec (crtract_apply_spectral_tilt
-# runs over the full vec, but only the first to_render slots are copied out).
-#
 # PARITY: exact svara-internal bit parity vs the f32 oracle is not attainable
 # (f32->f64 diverges through svara's DSP reached via crtract_synthesize). Tests
 # assert structural + parity-meaningful properties (total_samples / rejection /
@@ -103,7 +101,7 @@
 # ================================================================
 #ifdef PRANI_F32
 var PR_ST_0_3   = 0x3E99999A;           # 0.3   effort_amp base; effort breathiness delta scale
-var PR_ST_0_02  = 0x3CA3D70A;           # 0.02  the internal render block, 20 ms (vocalize's)
+var PR_ST_0_005 = 0x3BA3D70A;           # 0.005 the internal render block, 5 ms (ADR-0016)
 var PR_ST_1_2   = 0x3F99999A;           # 1.2   effort_amp multiplier
 var PR_ST_0_5   = 0x3F000000;           # 0.5   effort_tilt center / boundary boost gain
 var PR_ST_6_0   = 0x40C00000;           # 6.0   effort_tilt multiplier
@@ -112,7 +110,7 @@ var PR_ST_0_85  = 0x3F59999A;           # 0.85  release boundary fraction
 var PR_ST_0_15  = 0x3E19999A;           # 0.15  release boundary span
 #else
 var PR_ST_0_3   = 0x3fd3333333333333;   # 0.3   effort_amp base; effort breathiness delta scale
-var PR_ST_0_02  = 0x3f947ae147ae147b;   # 0.02  the internal render block, 20 ms (vocalize's)
+var PR_ST_0_005 = 0x3f747ae147ae147b;   # 0.005 the internal render block, 5 ms (ADR-0016)
 var PR_ST_1_2   = 0x3ff3333333333333;   # 1.2   effort_amp multiplier
 var PR_ST_0_5   = 0x3fe0000000000000;   # 0.5   effort_tilt center / boundary boost gain
 var PR_ST_6_0   = 0x4018000000000000;   # 6.0   effort_tilt multiplier
@@ -120,7 +118,7 @@ var PR_ST_0_1   = 0x3fb999999999999a;   # 0.1   attack boundary fraction
 var PR_ST_0_85  = 0x3feb333333333333;   # 0.85  release boundary fraction
 var PR_ST_0_15  = 0x3fc3333333333333;   # 0.15  release boundary span
 #endif
-# purr f0 clamp: purr_f0 = clamp(27.0 / 1.0, 20.0, 35.0)
+# purr f0 clamp: purr_f0 = clamp(27.0 / size_scale, 20.0, 35.0)
 #ifdef PRANI_F32
 var PR_ST_27_0  = 0x41D80000;           # 27.0  purr laryngeal cycle f0
 var PR_ST_20_0  = 0x41A00000;           # 20.0  purr clamp low
@@ -179,12 +177,26 @@ var PR_ST_0_75  = 0x3fe8000000000000;   # 0.75
 #   block           : one reusable synthesis block vec, rewritten per fill
 #   last_error      : PRANI_ERR_NONE, or why a fill retired the stream (2.2.0);
 #                     read with stream_last_error
-#   block_size      : the internal render block, sample_rate * 0.02 (vocalize's)
+#   block_size      : the internal render block, sample_rate * 0.005 (ADR-0016)
 #   block_len       : samples in the current internal block
 #   block_pos       : how many of them have been handed to the host
 #   rendered_into   : samples rendered into blocks so far (>= samples_rendered)
 #   tilt_cell       : 8 bytes holding the tilt lowpass's last output, carried
 #                     across blocks (2.2.1)
+# and since 2.4.1 (ADR-0017, ADR-0018), all set once by stream_plan:
+#   level           : what the voice is multiplied by to be at PR_ST_VOICE_RMS
+#   purr_f0         : a cat purr's own pitch
+#   mouth           : FormantTransitionContour ptr of a call that moves its mouth, or 0
+#   coupled         : 1 for a syrinx, whose first formant follows the pitch
+#   blend           : FormantBlend ptr the mouth's place is worked out in, or 0
+#   forms, widths   : 3-slot vecs: formants and bandwidths to give the tract, or 0
+#   sub_f0          : pitch of the subharmonic, of a species that has one
+#   second_f0       : pitch of a canid's second voice, or 0
+#   fire_amp        : amplitude of a dragon's breath
+#   chaos_rng       : generator of the subharmonic's chaos, or 0 for a species without
+#   fire_rng        : generator of a dragon's breath, or 0
+#   nasal_len       : samples of the call's nasal phase, 0 without one
+#   notch           : 32 bytes: the nasal notch's state
 # No serde: the Rust `SynthStream` did not derive Serialize (transient state).
 #
 # urgency, options, contour_pts and block exist so a fill allocates nothing of
@@ -199,7 +211,33 @@ struct SynthStream {
     samples_rendered; tract; f0; amplitude_scale; effort_amp;
     spectral_tilt; is_cat_purr; urgency; options; contour_pts; block;
     last_error; block_size; block_len; block_pos; rendered_into; tilt_cell;
+    level; purr_f0; mouth; coupled; blend; forms; widths; sub_f0; second_f0;
+    fire_amp; chaos_rng; fire_rng; nasal_len; notch;
 }
+
+# THE VOICE'S LEVEL (2.4.1, ADR-0017). What a voice's own sounds are, in RMS, before
+# anything is added to it, whatever the species, the call, the pitch and the sample rate:
+# the amplitudes of what is added (the subharmonic's 0.4, the second voice's 0.15, the
+# fire's) are the oracle's, for a voice that goes up to about 1. Through 2.4.0 the voices
+# went on as they came out of their tracts, 6 to 59 dB below this, and the layers drowned
+# them.
+#
+# The level is measured on the call in miniature: the same voice, call and intent, all
+# of its pitch contour and all its mouth does, in 4/30 of a second, which is as long as
+# a cricket's chirp, so that its pause is not in it. That predicts the RMS of a whole
+# call of 0.15 to 3 s within 1.3 dB for each species and call (rms 0.44), where a tenth
+# of a second from the middle of the call itself is up to 9.3 dB off. It depends on what
+# is called and not on how long, and takes the tract some 1/7 s of audio, once a call.
+#
+# PR_ST_OUT_GAIN then leaves room above: the loudest call there is, at the loudest
+# intent and at full effort, stays below full scale.
+#ifdef PRANI_F32
+var PR_ST_VOICE_RMS = 0x3E99999A;           # 0.3
+var PR_ST_OUT_GAIN  = 0x3E800000;           # 0.25
+#else
+var PR_ST_VOICE_RMS = 0x3fd3333333333333;   # 0.3
+var PR_ST_OUT_GAIN  = 0x3fd0000000000000;   # 0.25
+#endif
 
 # new(voice, voc, intent, sample_rate, duration) -- SynthStream::new. Does not
 # allocate the full output; audio is produced incrementally via
@@ -209,11 +247,10 @@ struct SynthStream {
 # module header's INPUT RANGES table for every rejection and its code.
 #must_use
 fn stream_new(voice, voc, intent, sample_rate, duration) {
-    if (voice <= 0) { return prani_handle_code(voice, PRANI_ERR_INVALID_SPECIES); }   # ADR-0008
     # A live voice handle is a heap pointer. 0 is null and a NEGATIVE argument is
     # an unchecked crvoice_from_json_str failure code (-3): both would be
     # dereferenced by crvoice_species below, which is F1's crash class.
-    if (voice <= 0) { return PRANI_ERR_INVALID_SPECIES; }
+    if (voice <= 0) { return prani_handle_code(voice, PRANI_ERR_INVALID_SPECIES); }   # ADR-0008
     var species = crvoice_species(voice);
     # Same enum-erasure guard as crvoice_vocalize_with_intent: species_params
     # falls through to the FANTASY defaults for an unknown tag, so a voice built
@@ -227,7 +264,7 @@ fn stream_new(voice, voc, intent, sample_rate, duration) {
     }
     # sample_rate: finite and > 0. Deliberately NO lower bound of prani's own --
     # svara owns the real threshold and ADR-0001 forbids duplicating it, so
-    # 10 Hz still constructs here and is rejected at the first fill (ADR-0003).
+    # 10 Hz passes here and is svara's to refuse when the tract is built (ADR-0009).
     if (prani_is_positive(sample_rate) == 0) { return PRANI_ERR_INVALID_TRACT; }
     # duration: finite and >= 0. Zero is VALID (the oracle's
     # test_zero_duration_synthesis asserts an empty buffer, not an error).
@@ -235,7 +272,6 @@ fn stream_new(voice, voc, intent, sample_rate, duration) {
 
     var modifiers = prani_intent_modifiers(intent);
     if (prani_is_err(modifiers) == 1) { return modifiers; }   # PRANI_ERR_ALLOC (2.2.0)
-    var f0 = pr_mul(crvoice_effective_f0(voice), IntentModifiers_pitch_scale(modifiers));
     var effective_duration = pr_mul(duration, IntentModifiers_duration_scale(modifiers));
     # total_samples = (effective_duration * sample_rate) as usize -- ranged BEFORE
     # the conversion (prani_sample_count_ok says why). The intent's duration_scale
@@ -245,19 +281,35 @@ fn stream_new(voice, voc, intent, sample_rate, duration) {
     if (prani_sample_count_ok(raw_samples) == 0) {
         return PRANI_ERR_INVALID_VOCALIZATION;
     }
-    var total_samples = pr_to(raw_samples);
+    var is_cat_purr = 0;
+    if (voc == PRANI_VOC_PURR) {
+        if (species == PRANI_SP_CAT) { is_cat_purr = 1; }
+    }
+    var self = stream_plan(voice, voc, is_cat_purr, modifiers, sample_rate, pr_to(raw_samples));
+    if (prani_is_err(self) == 1) { return self; }
+    SynthStream_set_intent(self, intent);
+    return self;
+}
 
+# stream_plan(voice, voc, is_cat_purr, modifiers, sample_rate, total_samples) -- a stream
+# of `total_samples` samples, for a voice, a call, modifiers and a rate its caller has
+# checked: stream_new, crvoice_vocalize_with_intent and crvoice_synthesize_cat_purr
+# (2.4.1, ADR-0018). Everything a render needs is worked out and allocated here, once,
+# and a refusal of any of it is reported (ADR-0008), so that a fill allocates nothing.
+# Returns a SynthStream ptr or a NEGATIVE PRANI_ERR_*. Its `intent` is IDLE: a render
+# reads the modifiers alone.
+fn stream_plan(voice, voc, is_cat_purr, modifiers, sample_rate, total_samples) {
+    var species = crvoice_species(voice);
+    var params = CreatureVoice_params(voice);
+    var f0 = pr_mul(crvoice_effective_f0(voice), IntentModifiers_pitch_scale(modifiers));
     var effort = crvoice_vocal_effort(voice);
     var effort_amp = pr_add(PR_ST_0_3, pr_mul(effort, PR_ST_1_2));
-    var effort_tilt_offset = pr_mul(pr_sub(effort, PR_ST_0_5), PR_ST_6_0);
-    var vocalization_tilt = crvoice_vocalization_spectral_offset(voc);
-    # 2.2.0: the species' row is read from a stack buffer (128 bytes, sizeof
-    # SpeciesParams, pinned in tests/species.tcyr) -- only its tilt is needed here,
-    # and this used to keep a whole SpeciesParams for the life of the process.
-    var row[128];
-    var species_params = species_params_into(&row, species);
+    var effort_tilt_offset = pr_mul(pr_sub(effort, PR_ST_0_5), PR_ST_6_0);        # -3..+3
+    # spectral tilt: species base + vocalization + vocal effort. 2.4.1: the voice's own,
+    # as in a whole call; the stream read the species' row, which differs for a voice
+    # whose document set it.
     var spectral_tilt = pr_add(
-      pr_add(SpeciesParams_spectral_tilt(species_params), vocalization_tilt),
+      pr_add(SpeciesParams_spectral_tilt(params), crvoice_vocalization_spectral_offset(voc)),
       effort_tilt_offset);
 
     # F11, at the point of use: these three are SNAPSHOTS of the voice, and
@@ -269,28 +321,14 @@ fn stream_new(voice, voc, intent, sample_rate, duration) {
         return PRANI_ERR_INVALID_SPECIES;
     }
 
-    var is_cat_purr = 0;
-    if (voc == PRANI_VOC_PURR) {
-        if (species == PRANI_SP_CAT) { is_cat_purr = 1; }
-    }
-
-    var self = prani_alloc(sizeof(SynthStream));
-    if (self < 0) { return self; }   # PRANI_ERR_ALLOC (2.2.0)
-    var options = crtract_options_default();
-    if (prani_is_err(options) == 1) { return options; }
-    var contour_pts = prani_vec_new();
-    if (contour_pts < 0) { return contour_pts; }
-    var tilt_cell = prani_alloc(8);
-    if (tilt_cell < 0) { return tilt_cell; }
-    store64(tilt_cell, 0);
     # 2.2.1 (ADR-0009, audits B4 and B10): the tract is built here, from the voice's
-    # OWN params, exactly as crvoice_vocalize_with_intent builds its tract: a clone
-    # with the effort's breathiness delta added (the purr, like the voice's purr,
-    # takes the params as they are). Through 2.2.0 the first fill built it from the
-    # species table, so a voice's breathiness, jitter and shimmer never reached a
-    # stream, and a sample rate svara rejects was reported only by a fill -- and
-    # not at all for a stream short enough to have no samples.
-    var tparams = crvoice_clone_params(CreatureVoice_params(voice));
+    # OWN params: a clone with the effort's breathiness delta added (the purr takes the
+    # params as they are). Through 2.2.0 the first fill of a stream built it from the
+    # species table, so a voice's breathiness, jitter and shimmer never reached one,
+    # and a sample rate svara rejects was reported only by a fill -- and not at all for
+    # a stream short enough to have no samples. A clone, because the voice's own params
+    # stay as they are (the Rust cloned too).
+    var tparams = crvoice_clone_params(params);
     if (prani_is_err(tparams) == 1) { return tparams; }
     if (is_cat_purr == 0) {
         var delta = pr_mul(pr_abs(pr_sub(effort, PR_ST_0_5)), PR_ST_0_3);
@@ -299,7 +337,82 @@ fn stream_new(voice, voc, intent, sample_rate, duration) {
     }
     var tract = crtract_new(tparams, sample_rate);
     if (prani_is_err(tract) == 1) { return tract; }
-    var block_size = pr_to(pr_mul(sample_rate, PR_ST_0_02));
+
+    # 2.3.2 (audit D1, ADR-0011): the layers add sources of their own, each an
+    # independent pitch the tract's check never sees: the canid biphonation at 1.78 x
+    # f0 and the subharmonic at 0.5 x f0, both from the unclamped f0 and without the
+    # contour. Through 2.3.1 the biphonation aliased and returned success: a dog at
+    # 8 kHz with its f0 raised to 2000 Hz put its 4984 Hz voice at 3016 Hz, and a
+    # default wolf howling at 1201 Hz put its 712 Hz voice at 489 Hz. Checked after
+    # crtract_new, so a rate svara refuses is still reported as svara's. A call of no
+    # samples renders neither source and is not refused, as the tract's own checks,
+    # which run per block, do not refuse it either.
+    var second_f0 = 0;
+    var sub_f0 = 0;
+    var chaos_rng = 0;
+    var fire_rng = 0;
+    var mouth = 0;
+    var coupled = 0;
+    var nasal_len = 0;
+    if (is_cat_purr == 0) {
+        if (crvoice_species_is_canid(species) == 1) {
+            if (crvoice_voc_is_howl_or_whine(voc) == 1) { second_f0 = pr_mul(f0, PR_V_1_78); }   # ~minor seventh
+        }
+        if (crvoice_species_has_subharmonics(species) == 1) { sub_f0 = pr_mul(f0, PR_ST_0_5); }
+        if (total_samples > 0) {
+            if (crtract_pitch_ok(second_f0, sample_rate) == 0) { return PRANI_ERR_INVALID_TRACT; }
+            if (crtract_pitch_ok(sub_f0, sample_rate) == 0) { return PRANI_ERR_INVALID_TRACT; }
+        }
+        # the generators of the layers' noises: subharmonics (Lion / Dragon /
+        # Crocodilian) with their chaos, and a dragon's breath
+        if (crvoice_species_has_subharmonics(species) == 1) {
+            chaos_rng = prani_rng_new(species_params_resonance_seed(params) + 0xCA05);
+            if (prani_is_err(chaos_rng) == 1) { return chaos_rng; }   # PRANI_ERR_ALLOC (2.2.0)
+        }
+        if (species == PRANI_SP_DRAGON) {
+            fire_rng = prani_rng_new(species_params_resonance_seed(params) + 0xF12E);
+            if (prani_is_err(fire_rng) == 1) { return fire_rng; }   # PRANI_ERR_ALLOC (2.2.0)
+        }
+        mouth = crvoice_formant_transition_contour(voc, species);
+        if (prani_is_err(mouth) == 1) { return mouth; }   # 0 is None; <0 is ALLOC
+        if (SpeciesParams_apparatus(params) == PRANI_APP_SYRINGEAL) { coupled = 1; }
+        var nasal_phase = crvoice_nasal_phase_fraction(voc, species);   # < 0 is None
+        if (pr_ge(nasal_phase, 0)) { nasal_len = crvoice_nasal_len(total_samples, nasal_phase); }
+    }
+
+    # 2.0.9, 2.2.0: storage rewritten by every block, allocated ONCE here. What it is
+    # for is in the struct's comment.
+    var self = prani_alloc(sizeof(SynthStream));
+    if (self < 0) { return self; }   # PRANI_ERR_ALLOC (2.2.0)
+    var options = crtract_options_default();
+    if (prani_is_err(options) == 1) { return options; }
+    var contour_pts = prani_vec_new();
+    if (contour_pts < 0) { return contour_pts; }
+    var cells = prani_alloc(40);
+    if (cells < 0) { return cells; }
+    memset(cells, 0, 40);
+    var blend = 0;
+    var forms = 0;
+    var widths = 0;
+    if (mouth != 0) {
+        blend = prani_alloc(sizeof(FormantBlend));
+        if (blend < 0) { return blend; }
+    }
+    if ((mouth != 0) | (coupled == 1)) {
+        forms = prani_vec_with_capacity(3);
+        if (forms < 0) { return forms; }
+        if (prani_vec_push_zeros(forms, 3) < 0) { return PRANI_ERR_ALLOC; }
+        widths = prani_vec_with_capacity(3);
+        if (widths < 0) { return widths; }
+        if (prani_vec_push_zeros(widths, 3) < 0) { return PRANI_ERR_ALLOC; }
+    }
+    # 5 ms (ADR-0016). DIVERGENCE (ADR-0001): floored at 1. The oracle
+    # (2.0.3:rust-old/src/voice.rs:227-231) computes `(sample_rate * 0.02) as usize`,
+    # which is 0 for any sample_rate < 50, and then loops `rendered +=
+    # block_size.min(num_samples - rendered)` -- an increment of 0, so the loop never
+    # terminates. Reproduced: sample_rate=10, duration=1.0 gives num_samples=10,
+    # block_size=0, and the call hangs while allocating a SynthesisOptions per iteration.
+    var block_size = pr_to(pr_mul(sample_rate, PR_ST_0_005));
     if (block_size < 1) { block_size = 1; }
     # 2.2.1: the reused block is sized for a whole block here, once. Each render
     # truncates it and pushes into capacity it already has, so the FIRST fill
@@ -309,7 +422,7 @@ fn stream_new(voice, voc, intent, sample_rate, duration) {
     if (block < 0) { return block; }   # PRANI_ERR_ALLOC (ADR-0008)
     SynthStream_set_voice(self, voice);
     SynthStream_set_vocalization(self, voc);
-    SynthStream_set_intent(self, intent);
+    SynthStream_set_intent(self, PRANI_INTENT_IDLE);
     SynthStream_set_sample_rate(self, sample_rate);
     SynthStream_set_total_samples(self, total_samples);
     SynthStream_set_samples_rendered(self, 0);
@@ -319,13 +432,9 @@ fn stream_new(voice, voc, intent, sample_rate, duration) {
     SynthStream_set_effort_amp(self, effort_amp);
     SynthStream_set_spectral_tilt(self, spectral_tilt);
     SynthStream_set_is_cat_purr(self, is_cat_purr);
-    # 2.0.9 per-stream scratch, allocated ONCE here so the fill path allocates
-    # nothing. `urgency` is a snapshot for the same reason f0 and effort_amp are:
-    # `intent` cannot change after construction, so prani_intent_modifiers(intent)
-    # returns the same four numbers on every fill, and the fill only ever read
-    # this one of them. The other two are storage, not values -- see the struct
-    # header. All three are allocated above, before any field is written, and a
-    # refusal of any of them is reported (2.2.0, ADR-0008).
+    # `urgency` is a snapshot for the same reason f0 and effort_amp are (2.0.9): the
+    # intent cannot change after construction, and a render reads this one of its four
+    # numbers per block.
     SynthStream_set_urgency(self, IntentModifiers_urgency(modifiers));
     SynthStream_set_options(self, options);
     SynthStream_set_contour_pts(self, contour_pts);
@@ -335,8 +444,59 @@ fn stream_new(voice, voc, intent, sample_rate, duration) {
     SynthStream_set_block_len(self, 0);
     SynthStream_set_block_pos(self, 0);
     SynthStream_set_rendered_into(self, 0);
-    SynthStream_set_tilt_cell(self, tilt_cell);
+    SynthStream_set_tilt_cell(self, cells);
+    SynthStream_set_level(self, PR_ONE);
+    # Cat Purr: 25-30 Hz laryngeal muscle cycling, larger cat = slightly lower purr.
+    SynthStream_set_purr_f0(self, pr_clamp(pr_div(PR_ST_27_0, CreatureVoice_size_scale(voice)),
+        PR_ST_20_0, PR_ST_35_0));
+    SynthStream_set_mouth(self, mouth);
+    SynthStream_set_coupled(self, coupled);
+    SynthStream_set_blend(self, blend);
+    SynthStream_set_forms(self, forms);
+    SynthStream_set_widths(self, widths);
+    SynthStream_set_sub_f0(self, sub_f0);
+    SynthStream_set_second_f0(self, second_f0);
+    SynthStream_set_fire_amp(self, pr_mul(SpeciesParams_breathiness(params), PR_V_0_4));
+    SynthStream_set_chaos_rng(self, chaos_rng);
+    SynthStream_set_fire_rng(self, fire_rng);
+    SynthStream_set_nasal_len(self, nasal_len);
+    SynthStream_set_notch(self, cells + 8);
+    if (total_samples > 0) { stream_find_level(self); }
     return self;
+}
+
+# stream_find_level(self) -- set what the stream's voice is multiplied by, from the call
+# in miniature (THE VOICE'S LEVEL, above), and put the tract back where it was. A
+# miniature that fails part of the way is measured as far as it got, and one that has
+# no sound leaves the level at 1: whether a call can be rendered is for its own blocks
+# to say, since a short one may not get to the pitch that its miniature fails at.
+fn stream_find_level(self) {
+    # 4/30 s; in this order a whole number of samples is one in either format
+    var total = pr_to(pr_div(pr_mul(SynthStream_sample_rate(self), pr_from(4)), pr_from(30)));
+    var sum = 0;
+    var done = 0;
+    while (done < total) {
+        var block = stream_render_voice(self, done, total);
+        if (prani_is_err(block) == 1) { break; }
+        # A trill's pauses are part of its voice: without them it was 3 dB quieter.
+        var e_am = crvoice_apply_am_pattern_from(block, SynthStream_vocalization(self), SynthStream_sample_rate(self),
+          done);
+        if (prani_is_err(e_am) == 1) { break; }
+        var n = vec_len(block);
+        var i = 0;
+        while (i < n) {
+            var x = pr_to64(vec_get(block, i));
+            sum = f64_add(sum, f64_mul(x, x));                     # f64-ok: a sum of squares, rounded once
+            i = i + 1;
+        }
+        done = done + n;
+    }
+    crtract_restart(SynthStream_tract(self));
+    if (done == 0) { return 0; }
+    var rms = f64_sqrt(f64_div(sum, f64_from(done)));              # f64-ok: as above
+    var level = pr_of64(f64_div(pr_to64(PR_ST_VOICE_RMS), rms));   # f64-ok: as above
+    if (prani_is_finite(level) == 1) { SynthStream_set_level(self, level); }
+    return 0;
 }
 
 # is_finished(self) -- 1 when all samples have been produced, else 0.
@@ -380,9 +540,8 @@ fn stream_samples_rendered(self) {
 # fill_buffer(self, buffer) -- fill the provided vec with audio samples. Returns
 # the number of samples actually written (may be < vec_len at end of stream).
 #
-# `buffer` is a vec handle (mutated in place). See the module header's
-# EQUIVALENT-RESULT SIMPLIFICATION note: tilt+amp are applied to each internal
-# BLOCK vec, which is then copied into the host's buffer.
+# `buffer` is a vec handle (mutated in place). Each internal BLOCK vec is finished
+# before it is copied into the host's buffer.
 #
 # ALLOCATION (2.0.9). This is the module's real-time entry point -- the header
 # advertises it for host audio callbacks -- and `alloc()` is a bump arena that
@@ -411,9 +570,9 @@ fn stream_samples_rendered(self) {
 # 0 B.
 #
 # INTERNAL BLOCKS (2.2.1, ADR-0009, audit B3). The host's buffer is served from
-# fixed 20 ms blocks rendered on the stream's own timeline (stream_render_block),
-# each at the contour f0 and boundary boost of its start, through the tilt filter
-# with its state carried. So a stream's samples do not depend on the host's buffer
+# fixed 5 ms blocks (20 ms through 2.4.0, ADR-0016) rendered on the stream's own
+# timeline (stream_render_block), each at the contour f0 and boundary boost of its
+# start, with every filter's state carried. So a stream's samples do not depend on the host's buffer
 # size. Through 2.2.0 the contour was sampled once per FILL and the tilt filter
 # restarted every fill.
 fn stream_fill_buffer(self, buffer) {
@@ -461,64 +620,171 @@ fn stream_fill_buffer(self, buffer) {
     return to_render;
 }
 
-# stream_render_block(self) -- render the stream's next internal block into its
-# block vec: min(block_size, what is left) samples, at the pitch contour and the
-# boundary boost of the block's START on the stream's timeline (as vocalize takes
-# them per 20 ms block), through the tilt lowpass with its state carried from the
-# block before, scaled by the snapshotted amplitude. Returns the block's length,
-# or a negative PRANI_ERR_* (the fill then takes ADR-0003's arm).
+# stream_render_voice(self, start, total) -- the voice alone, into the stream's block
+# vec: the samples from number `start` on of a call of `total`, at most a block of them,
+# with the pitch contour, the place of the mouth and the boundary boost of the block's
+# START. Returns the block vec, or a negative PRANI_ERR_*. The stream's own timeline is
+# not read, so that stream_find_level can render the call in miniature with it.
+fn stream_render_voice(self, start, total) {
+    var n = total - start;
+    if (n > SynthStream_block_size(self)) { n = SynthStream_block_size(self); }
+    var tract = SynthStream_tract(self);
+    var block = SynthStream_block(self);
+    if (SynthStream_is_cat_purr(self) == 1) {
+        return crtract_synthesize_purr_into(tract, n, SynthStream_purr_f0(self), block);
+    }
+    var t = pr_div(pr_from(start), pr_from(total));
+    var block_f0 = stream_pitch_contour_at_into(SynthStream_contour_pts(self),
+      SynthStream_vocalization(self), SynthStream_f0(self), t);
+    # A non-finite contour is a failed synthesis, and a refused contour vec comes
+    # back as PRANI_ERR_ALLOC's bits (2.2.0); both take ADR-0003's arm.
+    if (prani_is_finite(block_f0) == 0) {
+        if (block_f0 == PRANI_ERR_ALLOC) { return PRANI_ERR_ALLOC; }
+        return PRANI_ERR_SYNTHESIS_FAILED;
+    }
+
+    # formant transition if this vocalization has one
+    var forms = SynthStream_forms(self);
+    var widths = SynthStream_widths(self);
+    if (SynthStream_mouth(self) != 0) {
+        var fb = crvoice_formant_transition_at_into(SynthStream_mouth(self), t, SynthStream_blend(self));
+        vec_set(forms, 0, FormantBlend_f0(fb));
+        vec_set(forms, 1, FormantBlend_f1(fb));
+        vec_set(forms, 2, FormantBlend_f2(fb));
+        vec_set(widths, 0, FormantBlend_b0(fb));
+        vec_set(widths, 1, FormantBlend_b1(fb));
+        vec_set(widths, 2, FormantBlend_b2(fb));
+        # The Rust discarded this return (`let _ =`), so a refused block kept the
+        # last block's formants as success. 2.3.2 returns it (audit D3); the
+        # formants are placed in band first, so only a non-finite one is refused.
+        var fb_rc = crtract_set_formant_blend(tract, forms, widths, FormantBlend_blend(fb));
+        if (prani_is_err(fb_rc) == 1) { return fb_rc; }
+    }
+    # syringeal source-filter coupling: nudge F1 toward block_f0 (40%).
+    if (SynthStream_coupled(self) == 1) {
+        var params = CreatureTract_params(tract);
+        var sf0 = SpeciesParams_formant0(params);
+        vec_set(forms, 0, pr_add(sf0, pr_mul(pr_sub(block_f0, sf0), PR_V_0_4)));
+        vec_set(forms, 1, SpeciesParams_formant1(params));
+        vec_set(forms, 2, SpeciesParams_formant2(params));
+        vec_set(widths, 0, SpeciesParams_bandwidth0(params));
+        vec_set(widths, 1, SpeciesParams_bandwidth1(params));
+        vec_set(widths, 2, SpeciesParams_bandwidth2(params));
+        var cf_rc = crtract_set_formant_blend(tract, forms, widths, PR_ONE);
+        if (prani_is_err(cf_rc) == 1) { return cf_rc; }   # audit D3, as above
+    }
+
+    # non-stationary perturbation: jitter/shimmer boost at boundaries + urgency
+    var boundary_boost = PR_ONE;
+    if (pr_lt(t, PR_ST_0_1)) {
+        boundary_boost = pr_add(PR_ONE,
+          pr_mul(pr_sub(PR_ONE, pr_div(t, PR_ST_0_1)), PR_ST_0_5));
+    } elif (pr_gt(t, PR_ST_0_85)) {
+        boundary_boost = pr_add(PR_ONE,
+          pr_mul(pr_div(pr_sub(t, PR_ST_0_85), PR_ST_0_15), PR_ST_0_5));
+    }
+    var options = SynthStream_options(self);
+    SynthesisOptions_set_subharmonic_amp(options, 0);
+    SynthesisOptions_set_perturbation_scale(options, pr_add(boundary_boost, SynthStream_urgency(self)));
+    return crtract_synthesize_into(tract, block_f0, n, options, block);
+}
+
+# stream_render_block(self) -- render the stream's next internal block into its block
+# vec, all that a call is: min(block_size, what is left) samples of the voice, at its
+# level, and then in this order the subharmonics, a dragon's breath, a canid's second
+# voice, the nasal notch, a trill's AM, the tilt lowpass, the loudness and the envelope,
+# each with its state carried from the block before. Returns the block's length, or a
+# negative PRANI_ERR_* (the fill then takes ADR-0003's arm).
 fn stream_render_block(self) {
     var total = SynthStream_total_samples(self);
     var start = SynthStream_rendered_into(self);
-    var n = total - start;
-    if (n > SynthStream_block_size(self)) { n = SynthStream_block_size(self); }
-    if (n <= 0) { return PRANI_ERR_SYNTHESIS_FAILED; }
-    var tract = SynthStream_tract(self);
-
-    var block = 0;
-    if (SynthStream_is_cat_purr(self) == 1) {
-        var purr_f0 = pr_clamp(PR_ST_27_0, PR_ST_20_0, PR_ST_35_0);
-        block = crtract_synthesize_purr_into(tract, n, purr_f0, SynthStream_block(self));
-    } else {
-        var total_max = total;
-        if (total_max < 1) { total_max = 1; }   # total_samples.max(1)
-        var t = pr_div(pr_from(start), pr_from(total_max));
-        var contour = stream_pitch_contour_at_into(SynthStream_contour_pts(self),
-          SynthStream_vocalization(self), SynthStream_f0(self), t);
-        # A non-finite contour is a failed synthesis, and a refused contour vec comes
-        # back as PRANI_ERR_ALLOC's bits (2.2.0); both take ADR-0003's arm.
-        if (prani_is_finite(contour) == 0) {
-            if (contour == PRANI_ERR_ALLOC) { return PRANI_ERR_ALLOC; }
-            return PRANI_ERR_SYNTHESIS_FAILED;
-        }
-
-        var boundary_boost = PR_ONE;
-        if (pr_lt(t, PR_ST_0_1)) {
-            boundary_boost = pr_add(PR_ONE,
-              pr_mul(pr_sub(PR_ONE, pr_div(t, PR_ST_0_1)), PR_ST_0_5));
-        } elif (pr_gt(t, PR_ST_0_85)) {
-            boundary_boost = pr_add(PR_ONE,
-              pr_mul(pr_div(pr_sub(t, PR_ST_0_85), PR_ST_0_15), PR_ST_0_5));
-        }
-        var perturbation_scale = pr_add(boundary_boost, SynthStream_urgency(self));
-
-        var options = SynthStream_options(self);
-        SynthesisOptions_set_subharmonic_amp(options, 0);
-        SynthesisOptions_set_perturbation_scale(options, perturbation_scale);
-        block = crtract_synthesize_into(tract, contour, n, options, SynthStream_block(self));
-    }
+    if (start >= total) { return PRANI_ERR_SYNTHESIS_FAILED; }
+    var block = stream_render_voice(self, start, total);
     if (prani_is_err(block) == 1) { return block; }
+    prani_vec_scale(block, SynthStream_level(self));   # ADR-0017
+    var n = vec_len(block);
+    var sr = SynthStream_sample_rate(self);
 
-    var e_tilt = crtract_apply_spectral_tilt_from(block, SynthStream_spectral_tilt(self),
-      SynthStream_sample_rate(self), SynthStream_tilt_cell(self));
-    # audit B8: a rejected tilt is a failed fill, not an untilted block.
-    if (prani_is_err(e_tilt) == 1) { return e_tilt; }
+    if (SynthStream_is_cat_purr(self) == 0) {
+        # 1. subharmonics + deterministic chaos (Lion / Dragon / Crocodilian).
+        if (SynthStream_chaos_rng(self) != 0) {
+            var e_sub = crvoice_add_subharmonics(block, start, total, SynthStream_sub_f0(self),
+              SynthStream_chaos_rng(self), sr);
+            if (prani_is_err(e_sub) == 1) { return e_sub; }
+        }
+        # 2. dragon fire-breath: broadband turbulent noise mixed in.
+        if (SynthStream_fire_rng(self) != 0) {
+            var e_fire = crvoice_add_fire_breath(block, start, total, SynthStream_fire_amp(self),
+              SynthStream_fire_rng(self), sr);
+            if (prani_is_err(e_fire) == 1) { return e_fire; }
+        }
+        # 3. biphonation for canids (Wolf/Dog Howl/Whine): second independent pitch.
+        if (SynthStream_second_f0(self) != 0) {
+            var e_second = crvoice_add_second_voice(block, start, total, SynthStream_second_f0(self), sr);
+            if (prani_is_err(e_second) == 1) { return e_second; }
+        }
+        # 4. nasal anti-formant (spectral notch) during the nasal phase.
+        var e_nasal = crvoice_apply_nasal_antiformant_from(block, sr, SynthStream_nasal_len(self), start,
+          SynthStream_notch(self));
+        if (prani_is_err(e_nasal) == 1) { return e_nasal; }
+        # 5. vocalization-specific AM patterns (bird trills).
+        var e_am = crvoice_apply_am_pattern_from(block, SynthStream_vocalization(self), sr, start);
+        if (prani_is_err(e_am) == 1) { return e_am; }
+        # 6. spectral tilt: species base + vocalization + vocal effort.
+        var e_tilt = crtract_apply_spectral_tilt_from(block, SynthStream_spectral_tilt(self), sr,
+          SynthStream_tilt_cell(self));
+        # audit B8: a rejected tilt is a failed fill, not an untilted block.
+        if (prani_is_err(e_tilt) == 1) { return e_tilt; }
+    }
+    # 7. amplitude scaling from intent x vocal effort, and the room above (ADR-0017).
     var amp = pr_mul(SynthStream_amplitude_scale(self), SynthStream_effort_amp(self));
-    prani_vec_scale(block, amp);
+    prani_vec_scale(block, pr_mul(amp, PR_ST_OUT_GAIN));
+    # 8. amplitude envelope based on vocalization shape.
+    var e_env = crvoice_apply_vocalization_envelope_from(block, SynthStream_vocalization(self), start, total);
+    if (prani_is_err(e_env) == 1) { return e_env; }
+
     SynthStream_set_rendered_into(self, start + n);
     SynthStream_set_block_len(self, n);
     SynthStream_set_block_pos(self, 0);
     return n;
+}
+
+# stream_drain(self) -- all that is left of a stream, in one new vec: of one that was
+# just planned, the whole call (2.4.1, ADR-0018). The room for it is taken once, after the
+# first block, so a call that is refused there keeps no output buffer (2.4.0). Returns
+# the vec, or a negative PRANI_ERR_*: the stream's own if it has failed, or fails now,
+# which retires it as a fill does (ADR-0003), and a stream past one vec's limit is
+# refused.
+fn stream_drain(self) {
+    if (self <= 0) { return prani_handle_code(self, PRANI_ERR_INVALID_VOCALIZATION); }   # ADR-0008
+    if (SynthStream_last_error(self) != PRANI_ERR_NONE) { return SynthStream_last_error(self); }
+    var total = SynthStream_total_samples(self);
+    var left = total - SynthStream_samples_rendered(self);
+    var samples = prani_vec_with_capacity(0);
+    if (samples < 0) { return samples; }   # PRANI_ERR_ALLOC (2.2.0)
+    var block = SynthStream_block(self);
+    while (vec_len(samples) < left) {
+        if (SynthStream_block_pos(self) >= SynthStream_block_len(self)) {
+            var n = stream_render_block(self);
+            if (n < 0) {
+                SynthStream_set_last_error(self, n);
+                SynthStream_set_samples_rendered(self, total);
+                return n;
+            }
+        }
+        if (vec_len(samples) == 0) {
+            var room = prani_vec_reserve(samples, left);
+            if (room < 0) { return room; }   # PRANI_ERR_ALLOC (2.2.0)
+        }
+        var i = SynthStream_block_pos(self);
+        while (i < SynthStream_block_len(self)) {
+            if (prani_vec_push(samples, vec_get(block, i)) < 0) { return PRANI_ERR_ALLOC; }
+            i = i + 1;
+        }
+        SynthStream_set_block_pos(self, i);
+    }
+    SynthStream_set_samples_rendered(self, total);
+    return samples;
 }
 
 # next_block(self, block_size) -- produce the next block of audio as an owned

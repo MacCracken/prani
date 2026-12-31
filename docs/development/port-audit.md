@@ -153,21 +153,21 @@ tolerance. stdlib (assert/vec/math/alloc) auto-resolves — do not include it.
 
 | Module | LOC | Status | Deps | Notes |
 |--------|----:|--------|------|-------|
-| tract  | 436 | ✅ 283 | dsp, error, rng, species, **svara**, **naad** | `CreatureTract`/`SynthesisOptions`, `crtract_*`. All 5 apparatus paths + purr + formant-blend + spectral-tilt. svara glottal/tract/formant + naad `filter_biquad_new(NAAD_FILTER_BANDPASS,…)` (renamed from `FILTER_BANDPASS` by naad 2.2.0, absorbed in 2.0.2). Structural+determinism parity (f32→f64 diverges through svara internals). Dropped the svara FormantFilter fallback (naad bandpass always present for NoiseOnly under default features). |
+| tract  | 436 | ✅ 308 | dsp, error, rng, species, **svara**, **naad** | `CreatureTract`/`SynthesisOptions`, `crtract_*`. All 5 apparatus paths + purr + formant-blend + spectral-tilt. svara glottal/tract/formant + naad `filter_biquad_new(NAAD_FILTER_BANDPASS,…)` (renamed from `FILTER_BANDPASS` by naad 2.2.0, absorbed in 2.0.2). Structural+determinism parity (f32→f64 diverges through svara internals). Dropped the svara FormantFilter fallback (naad bandpass always present for NoiseOnly under default features). |
 | bridge | 213 | ✅ 85 | species, vocalization | 13 pure value-conversion fns, `bridge_*`. `PrPerturbation` struct for the `(f32,f32)` tuple return; cbrt via `f64_pow(x,1/3)`. NOT a voice dep (its `crate::voice::` refs are doc-links). |
 
 ### L3 — voice/bridge (mutually referential, one flat-namespace unit)
 
 | Module | LOC | Status | Deps | Notes |
 |--------|----:|--------|------|-------|
-| voice  | 705 | ✅ 359 | error, rng, dsp, species, tract, vocalization, bridge, hisab | `CreatureVoice`, `crvoice_*` (helpers prefixed too — stream reuses `crvoice_vocalization_spectral_offset`). Full orchestration: pitch/formant contour tables (flat vecs), 20ms block loop, species effects (chaos `+0xCA05`, fire `+0xF12E`, biphonation, nasal notch, AM, tilt, envelope via hisab `ease_in_out_smooth`). Structural+determinism parity through svara; exact where svara-independent. |
+| voice  | 705 | ✅ 359 | error, rng, dsp, species, tract, vocalization, bridge, hisab | `CreatureVoice`, `crvoice_*` (helpers prefixed too — stream reuses `crvoice_vocalization_spectral_offset`). Pitch/formant contour tables (flat vecs), species effects (chaos `+0xCA05`, fire `+0xF12E`, biphonation, nasal notch, AM, tilt, envelope via hisab `ease_in_out_smooth`). Structural+determinism parity through svara; exact where svara-independent. |
 
 ### L4 — composites
 
 | Module   | LOC | Status | Deps | Notes |
 |----------|----:|--------|------|-------|
 | preset   | 160 | ✅ 200 | species, voice | `VoicePreset` + 11 named preset constructors + `preset_all`. `preset_build` chains crvoice builders. |
-| stream   | 271 | ✅ 160 | error, species, tract, vocalization, voice | `SynthStream` pull-based synth; lazy tract init; reuses `crvoice_vocalization_spectral_offset`; `stream_pitch_contour_at` (f0-returning). fill_buffer applies tilt+amp to block then copies (equivalent to oracle). |
+| stream   | 271 | ✅ 173 | error, species, tract, vocalization, voice | `SynthStream` pull-based synth, and since 2.4.1 the one loop of a whole call ([ADR-0018](../adr/0018-a-stream-is-the-whole-call.md)), which the oracle's stream was not; `stream_pitch_contour_at` (f0-returning). |
 | (sequence full synth methods now covered via voice/stream) | | | | |
 
 ### L5 — FFI surface

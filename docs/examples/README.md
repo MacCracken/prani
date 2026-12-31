@@ -40,7 +40,8 @@ consumer-green was dropped from 2.0.8's gate. Consumer-green itself stays open o
 the [roadmap](../development/roadmap.md), blocked on kiran and joshua — an example
 is not a host. It
 also proves the FFI and Cyrius-level drains produce **sample-for-sample identical
-audio**, so the FFI is a thin adapter and not a second implementation.
+audio**, so the FFI is a thin adapter and not a second implementation, and, since 2.4.1,
+that both are the whole call that `crvoice_vocalize_with_intent` returns.
 
 **They find real defects.** Writing these five surfaced two that the 2.0.3 audit,
 the 2.0.4 parity sweep and the 2.0.5 range survey all missed: an out-of-range

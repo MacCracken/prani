@@ -63,6 +63,9 @@ cut.**
 1. **The tract keeps a sample clock.** `CreatureTract.clock` counts the samples the
    tract has rendered. The three arms take time as `(clock + i) / sample_rate` and
    advance the clock, so rendering in blocks is rendering in one call.
+   *Extended in 2.4.1 by [ADR-0016](0016-a-voice-goes-on-from-block-to-block.md):* the
+   syringeal arm adds up a phase for each tone instead, since time alone breaks a tone whose
+   pitch changes, and the glottal source and the resonators go on as well.
    `crtract_reset` zeroes it. It roundtrips through JSON as `"clock"`, a plain integer,
    because ADR-0005 restores prani's own state. A document written before 2.2.1 has no
    clock and decodes at 0, the time base such a tract had.
@@ -80,7 +83,9 @@ cut.**
    `sample_rate × 0.02` samples (vocalize's 20 ms), with the contour and boundary boost
    taken at each block's start and the tilt filter's state carried from block to block.
    It serves the host from those blocks. The output is bit-identical at every buffer
-   size, and `tests/stream.tcyr` pins it against a reference render.
+   size, and `tests/stream.tcyr` pins it against a reference render. *Since 2.4.1* a block
+   is 5 ms (ADR-0016), and vocalize drains the stream
+   ([ADR-0018](0018-a-stream-is-the-whole-call.md)).
 4. **A stream renders its voice.** The tract is built from the voice's own params plus
    vocalize's effort breathiness delta. The cat purr takes them unchanged, as
    `crvoice_vocalize`'s purr does.
@@ -126,7 +131,8 @@ cut.**
 - **Neutral**: the oracle's streaming and one-shot paths still differ in their post
   chain (subharmonics, biphonation, nasal anti-formant, AM, envelope), so a stream is
   still not sample-for-sample a vocalize. The two now share their block structure, and
-  that is all they share.
+  that is all they share. *Until 2.4.1, which made them one
+  ([ADR-0018](0018-a-stream-is-the-whole-call.md)).*
 
 ## Alternatives considered
 

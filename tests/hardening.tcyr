@@ -37,12 +37,12 @@ alloc_init();
 #ifdef PRANI_F32
 var H_SR      = 0x472C4400;           # 44100.0  a sample rate svara accepts
 var H_DUR_005 = 0x3D4CCCCD;           # 0.05 s
-var H_0_02    = 0x3CA3D70A;           # 0.02     the 20 ms block constant
+var H_0_02    = 0x3CA3D70A;           # 0.02     the oracle's 20 ms block constant
 var H_3_0     = 0x40400000;           # 3.0      an out-of-range size scale
 #else
 var H_SR      = 0x40e5888000000000;   # 44100.0  a sample rate svara accepts
 var H_DUR_005 = 0x3fa999999999999a;   # 0.05 s
-var H_0_02    = 0x3f947ae147ae147b;   # 0.02     the 20 ms block constant
+var H_0_02    = 0x3f947ae147ae147b;   # 0.02     the oracle's 20 ms block constant
 var H_3_0     = 0x4008000000000000;   # 3.0      an out-of-range size scale
 #endif
 
@@ -118,13 +118,16 @@ assert_eq(stream_is_finished(hs), 1, "and it reads as finished, so a drain loop 
 # terminates. It is NOT independently reachable now -- F1's guard rejects
 # everything below ~1000 Hz before the loop is built -- so this asserts the
 # arithmetic and keeps the floor as a second line, not as a fix for a live
-# defect.
+# defect. Since 2.4.1 prani's block is 5 ms (ADR-0016), and it underflows below 200.
 # ================================================================
 test_group("F2 block_size arithmetic underflows below 50 Hz (floor is defense in depth)");
 assert_eq(pr_to(pr_mul(pr_from(10), H_0_02)), 0, "sr=10 -> block_size 0 unfloored");
 assert_eq(pr_to(pr_mul(pr_from(49), H_0_02)), 0, "sr=49 -> block_size 0 unfloored");
 assert_eq(pr_to(pr_mul(pr_from(50), H_0_02)), 1, "sr=50 -> block_size 1");
 assert_eq(pr_to(pr_mul(H_SR, H_0_02)), 882, "sr=44100 -> block_size 882");
+assert_eq(pr_to(pr_mul(pr_from(199), PR_ST_0_005)), 0, "prani's own: sr=199 -> block_size 0 unfloored");
+assert_eq(pr_to(pr_mul(pr_from(200), PR_ST_0_005)), 1, "sr=200 -> block_size 1");
+assert_eq(pr_to(pr_mul(H_SR, PR_ST_0_005)), 220, "sr=44100 -> block_size 220");
 
 # ================================================================
 # F3 (HIGH) -- a parse failure was indistinguishable from a successful parse.
@@ -255,7 +258,7 @@ assert_eq(prani_is_err(hb_out), 0, "control: the call still succeeds");
 assert_eq(vec_len(hb_out), 2205, "control: and still returns 0.05 s of audio");
 # 2.2.1 (audit D3): this group's only bound was "under 1 MB" against a 16-byte
 # regression, and a SynthesisOptions per block survived every suite. The exact
-# test: 0.05 s (2205 samples, 3 blocks) against 0.07 s (3087, 4 blocks). Since 2.4.0
+# test: 0.05 s (2205 samples, 11 blocks of 5 ms) against 0.07 s (3087, 15). Since 2.4.0
 # the output is allocated once, at its length, and the tract keeps its glottal
 # source, so the difference is the 882 samples more, 8 bytes each, and nothing else.
 # One SynthesisOptions per block would add 16 bytes to it.
@@ -265,9 +268,9 @@ crvoice_vocalize(hb7, PRANI_VOC_HOWL, H_SR, pr_of64(0x3FB1EB851EB851EC));   # wa
 var hb7_before = alloc_used();
 var hb7_out = crvoice_vocalize(hb7, PRANI_VOC_HOWL, H_SR, pr_of64(0x3FB1EB851EB851EC));
 var hb7_used = alloc_used() - hb7_before;
-assert_eq(vec_len(hb7_out), 3087, "control: 0.07 s is a fourth block (2646 = 3 x 882)");
+assert_eq(vec_len(hb7_out), 3087, "control: 0.07 s is four blocks more (220 samples each)");
 assert_eq(hb7_used - hb_used, (3087 - 2205) * 8,
-  "one more 20 ms block costs its samples and nothing else");
+  "four more blocks cost their samples and nothing else");
 
 # ================================================================
 # F12 (CRITICAL, 2.0.5) -- the WHOLE band (1000, 7500] aborted the process.
@@ -1150,6 +1153,31 @@ assert_eq(crtract_from_json_str(t_json_set(ck_doc, "\"clock\":", "-1")), PRANI_E
   "a negative clock is refused");
 assert_eq(crtract_from_json_str(t_json_set(ck_doc, "\"clock\":", "\"x\"")), PRANI_ERR_INVALID_TRACT,
   "a clock that is not an integer is refused");
+
+test_group("2.4.1 -- a bird's two tones survive JSON, and a document without them begins at 0");
+# ADR-0016 gave the tract a phase for each, prani's own state as the clock is (ADR-0005).
+# f64 bits in both builds, as a document holds every real.
+var tn_t = crtract_new(species_params(PRANI_SP_SONGBIRD), H_SR);
+assert_eq(prani_is_err(crtract_synthesize(tn_t, pr_from(3000), 300, crtract_options_default())), 0,
+  "control: the render that advances the tones succeeded");
+assert_eq((CreatureTract_tone1(tn_t) > 0) & (CreatureTract_tone2(tn_t) > 0), 1, "control: both are past 0");
+var tn_sb = str_builder_new();
+crtract_to_json(tn_t, tn_sb);
+var tn_doc = str_data(str_builder_build(tn_sb));
+var tn_r = crtract_from_json_str(tn_doc);
+assert_eq(prani_is_err(tn_r), 0, "control: the document decodes");
+assert_eq(CreatureTract_tone1(tn_r), CreatureTract_tone1(tn_t), "the first tone's phase roundtrips");
+assert_eq(CreatureTract_tone2(tn_r), CreatureTract_tone2(tn_t), "and the second's");
+var tn_old = crtract_from_json_str(t_json_set(t_json_set(tn_doc, "\"tone1\":", 0), "\"tone2\":", 0));
+assert_eq(prani_is_err(tn_old), 0, "a document without them, as 2.4.0 wrote, decodes");
+assert_eq(CreatureTract_tone1(tn_old) | CreatureTract_tone2(tn_old), 0, "and its tones begin at 0");
+assert_eq(crtract_from_json_str(t_json_set(tn_doc, "\"tone1\":", "4611686018427387904")), PRANI_ERR_INVALID_TRACT,
+  "a phase of 2.0 turns is refused");
+assert_eq(crtract_from_json_str(t_json_set(tn_doc, "\"tone2\":", "9221120237041090560")), PRANI_ERR_INVALID_TRACT,
+  "and a NaN");
+assert_eq(crtract_from_json_str(t_json_set(tn_doc, "\"tone2\":", "-1")), PRANI_ERR_INVALID_TRACT, "and a negative one");
+assert_eq(crtract_from_json_str(t_json_set(tn_doc, "\"tone1\":", "\"x\"")), PRANI_ERR_INVALID_TRACT,
+  "and one that is no number");
 
 test_group("2.2.1 A3/A4 -- a preset's own JSON reads back");
 var pj_q = preset_make("Big \"Bad\" Wolf", PRANI_SP_WOLF, PR_ONE, 0, 0);

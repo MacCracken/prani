@@ -153,6 +153,39 @@ which is f64 in both.
 *Since 2.4.0:* cycc stopped copying in cyrius 6.7.23, and both builds compile the same
 source. The next section has the figures.
 
+### What 2.4.1's repairs cost
+
+> **Dated 2026-12-30.** Seven rounds on one host, 2.4.0 and 2.4.1 alternating in both
+> formats, the fastest of the seven quoted. The load was 5 to 7 on 16 threads.
+
+| Benchmark | 2.4.0 | 2.4.1 | f64 | f32 |
+|---|---:|---:|---:|---:|
+| `crvoice_vocalize wolf_howl_0.05s@8k` | 0.076 ms | 0.248 ms | 3.26× | 3.26× |
+| `wolf_howl_1s` | 7.26 ms | 8.36 ms | 1.15× | 1.16× |
+| `cat_purr_500ms` | 2.08 ms | 3.04 ms | 1.46× | 1.44× |
+| `cricket_stridulate_300ms` | 1.32 ms | 1.98 ms | 1.50× | 1.49× |
+| `dragon_roar_1s` | 8.09 ms | 9.01 ms | 1.11× | 1.14× |
+| `snake_hiss_500ms` | 1.24 ms | 1.71 ms | 1.39× | 1.39× |
+| `songbird_trill_500ms` | 4.55 ms | 5.62 ms | 1.24× | 1.26× |
+| `lion_roar_1s` | 7.53 ms | 8.31 ms | 1.10× | 1.14× |
+| `wolf_alarm_howl_1s` | 5.09 ms | 6.04 ms | 1.19× | 1.21× |
+| `bee_buzz_300ms` | 1.53 ms | 2.26 ms | 1.48× | 1.47× |
+| `crow_screech_500ms` | 2.63 ms | 3.54 ms | 1.34× | 1.34× |
+| `crocodilian_rumble_1s` | 7.46 ms | 8.29 ms | 1.11× | 1.15× |
+| `wolf_howl_shout_1s` | 6.94 ms | 8.05 ms | 1.16× | 1.19× |
+| `stream_wolf_howl_1s` | 5.08 ms | 8.26 ms | 1.63× | 1.64× |
+
+The four rows that render no call did not move. A call now begins with 4/30 s of its voice,
+to find its level (ADR-0017): 10 million instructions, 0.63 ms, whatever its length, which
+is why the short ones grow most. Blocks of 5 ms add 3% (ADR-0016), and a stream makes the
+whole call (ADR-0018). For a stream, `stream_new` pays for the level, and a block of 5 ms
+is some 0.04 ms of a howl.
+
+| Instructions retired, the whole suite | f64 | f32 |
+|---|---:|---:|
+| 2.4.0 | 23,370 M | 23,694 M |
+| 2.4.1 | 30,369 M | 30,760 M |
+
 ### Both formats on cyrius 6.7.24 (2.4.0)
 
 > **Dated 2026-12-25.** Seven rounds on one host, each running 2.3.3 on cyrius 6.7.18
@@ -325,7 +358,7 @@ gate.** What it buys is a gate nobody will be tempted to switch off.
 | `emotion_evaluate` | ≤ **40 B/call** | one `PrEmotionOut`, which the caller receives — it is the result, not waste |
 | `emotion_evaluate_into`, `fatigue_modifiers_into`, `bridge_perturbation_from_urgency_into` | **0 B** | 2.2.1's per-frame forms: the caller owns the result struct |
 | `stream_fill_buffer` | **0 B** | the audio-callback path, the first fill included. **Was 8,800 B at 2.0.6** and up to 560 B at 2.3.3 |
-| `crvoice_vocalize` | **its samples + ≤ 12 KB** | the returned buffer takes its room once since 2.4.0; the rest is the tract. A 1 s howl at 44.1 kHz retains 363,144 B, from 1,095,760 at 2.3.3 |
+| `crvoice_vocalize` | **its samples + ≤ 12 KB** | the returned buffer takes its room once since 2.4.0; the rest is the tract. A 1 s howl at 44.1 kHz retains 358,192 B, from 1,095,760 at 2.3.3 |
 | `stream_next_block`, the two spatial effects | **one vec of the output's length** | exact |
 | a bout, a chorus | **their calls + one vec of the output's length** | exact; a chorus keeps 48 B more |
 
@@ -339,8 +372,9 @@ overhead being retained.
 560 B of it: 560, 560, 0, 560, 0 B across a 2,205-sample drain. Keeping one source and
 carrying it on would have changed the audio, because a new source starts with a fresh
 phase, jitter and shimmer. svara 3.15.0's `svara_glottal_restart` puts a source exactly
-where a new one starts, so since 2.4.0 the tract keeps one, each block restarts it, and
-the samples are the ones a new source gave.
+where a new one starts, so 2.4.0's tract kept one, each block restarted it, and the
+samples were the ones a new source gave. 2.4.1 carries it on, as a decision of its own
+([ADR-0016](adr/0016-a-voice-goes-on-from-block-to-block.md)): the restart was a buzz.
 
 The two rows that started this, still asserted in `tests/hardening.tcyr` as O1/O2:
 

@@ -1,0 +1,263 @@
+# calls.tcyr -- how a whole call sounds: that its voice goes on from block to block
+# (ADR-0016), and that all voices are at one level (ADR-0017). Both from 2.4.1.
+#
+# Through 2.4.0 every suite looked at a call's length, its peak and the RMS of a few
+# renders, and all of those were right while every call buzzed at 50 Hz, clicked where a
+# mouth moved, and came out of a dog 30 dB quieter than out of a lion. So what is asked
+# here is what a listener would notice, and of the public calls alone: the suite compiles
+# against 2.4.0 too, where 18 of its 22 assertions fail. That a stream is the same call is
+# in tests/stream.tcyr, and what goes on inside a tract in tests/tract.tcyr.
+#
+# A measure of sound is f64 in both builds, and none is tighter than the f32 build is
+# accurate, so both are held to the same bounds.
+
+include "lib/hisab.cyr"
+include "lib/goonj.cyr"
+include "lib/naad.cyr"
+include "lib/svara.cyr"
+include "src/real.cyr"
+include "src/error.cyr"
+include "src/logging.cyr"
+include "src/rng.cyr"
+include "src/dsp.cyr"
+include "src/spatial.cyr"
+include "src/vocalization.cyr"
+include "src/fatigue.cyr"
+include "src/emotion.cyr"
+include "src/sequence.cyr"
+include "src/species.cyr"
+include "src/bridge.cyr"
+include "src/tract.cyr"
+include "src/voice.cyr"
+include "src/preset.cyr"
+include "src/stream.cyr"
+
+alloc_init();
+
+const CL_SR = 48000;            # the rate of every render here
+const CL_MS20 = 960;            # 20 ms, a block of 2.4.0
+const CL_MS5 = 240;             # 5 ms, a block since 2.4.1
+
+# cl_call(sp, voc, intent, ms) -- a call of an ordinary animal of its species.
+fn cl_call(sp, voc, intent, ms) {
+    var seconds = pr_div(pr_from(ms), pr_from(1000));
+    return crvoice_vocalize_with_intent(crvoice_new(sp), voc, intent, pr_from(CL_SR), seconds);
+}
+# cl_at(v, i) -- sample i, as an f64.
+fn cl_at(v, i): f64 { return pr_to64(vec_get(v, i)); }
+# cl_rms(v, from, to) -- the RMS of samples from..to.
+fn cl_rms(v, from, to): f64 {
+    var sum: f64 = 0.0;
+    for (var i = from; i < to; i += 1) { sum = sum + cl_at(v, i) * cl_at(v, i); }
+    return f64_sqrt(sum / f64_from(to - from));
+}
+# cl_db(x) -- an amplitude in dB of full scale.
+fn cl_db(x: f64): f64 { return 20.0 * f64_ln(x) / 2.302585092994046; }
+# cl_say(what, sp, voc, x) -- name a call that is out of bounds, and by how much.
+fn cl_say(what: cstring, sp, voc, x: f64): i64 {
+    print("  ", 2);
+    print(what, strlen(what));
+    print(": species ", 10);
+    fmt_int(sp);
+    print(", vocalization ", 15);
+    fmt_int(voc);
+    print(": ", 2);
+    fmt_float(x, 2);
+    println("");
+    return 0;
+}
+
+# ================================================================
+test_group("a call of one pitch is not one block again and again");
+# cl_alike(v, lag) -- how alike the middle half of a call and itself `lag` samples later
+# are: 1 when they are the same.
+fn cl_alike(v, lag): f64 {
+    var from = vec_len(v) / 4;
+    var to = 3 * vec_len(v) / 4;
+    var both: f64 = 0.0;
+    for (var i = from; i < to; i += 1) { both = both + cl_at(v, i) * cl_at(v, i + lag); }
+    return both / f64_from(to - from) / (cl_rms(v, from, to) * cl_rms(v, from + lag, to + lag));
+}
+# A dog that threatens growls at 210 Hz, so that 20 ms are not a whole number of its
+# periods: 1.00 alike at 2.4.0, though nothing in the voice has a period of 20 ms.
+var gr_threat = cl_call(PRANI_SP_DOG, PRANI_VOC_GROWL, PRANI_INTENT_THREAT, 1000);
+var gr_a: f64 = cl_alike(gr_threat, CL_MS20);
+assert(gr_a < 0.6, "a growl at 210 Hz has no period of 20 ms");
+if (gr_a >= 0.6) { cl_say("alike", PRANI_SP_DOG, PRANI_VOC_GROWL, gr_a); }
+# One that has nothing to do growls at 300 Hz, six periods in 20 ms, which jitter and
+# shimmer make six others each time: 0.88 now, 1.00 at 2.4.0.
+var gr_b: f64 = cl_alike(cl_call(PRANI_SP_DOG, PRANI_VOC_GROWL, PRANI_INTENT_IDLE, 1000), CL_MS20);
+assert(gr_b < 0.95, "one at 300 Hz, which has, is not the same six periods each time");
+if (gr_b >= 0.95) { cl_say("alike", PRANI_SP_DOG, PRANI_VOC_GROWL, gr_b); }
+
+# ================================================================
+test_group("nothing clicks where two blocks meet");
+# cl_border(v) -- the sharpest bend in a call where two blocks of 5 ms meet, against the
+# sharpest anywhere else: a click is a bend that the sound itself does not have. The
+# borders of 2.4.0's 20 ms are among them.
+fn cl_border(v): f64 {
+    var at: f64 = 0.0;
+    var most: f64 = 0.0;
+    for (var i = 2; i < vec_len(v); i += 1) {
+        var bend: f64 = f64_abs(cl_at(v, i) - 2.0 * cl_at(v, i - 1) + cl_at(v, i - 2));
+        if ((i % CL_MS5 < 3) & (i > CL_MS5)) { at = f64_max(at, bend); } else { most = f64_max(most, bend); }
+    }
+    return at / most;
+}
+# cl_begins(v) -- how many blocks of 20 ms begin with a sample, one of the first five,
+# that is louder than all others in them by a quarter. Not by anything at all: a wave
+# may have a peak there, and does in one block of a wolf's 149, by 1%.
+fn cl_begins(v) {
+    var many = 0;
+    for (var k = 1; (k + 1) * CL_MS20 <= vec_len(v); k += 1) {
+        var first: f64 = 0.0;
+        var rest: f64 = 0.0;
+        for (var i = 0; i < CL_MS20; i += 1) {
+            var x: f64 = f64_abs(cl_at(v, k * CL_MS20 + i));
+            if (i < 5) { first = f64_max(first, x); } else { rest = f64_max(rest, x); }
+        }
+        if (first > 1.25 * rest) { many = many + 1; }
+    }
+    return many;
+}
+# The howl and the whine of a cat and the howls of the canids move their mouth, and a
+# bird's follows its pitch in every call: at 2.4.0 their bends at a border were 2 to 14
+# times as sharp as any other. The most now is a raptor's, 1.3, whose rumble falls
+# through 2 kHz, where a syrinx goes from its two tones to its source.
+var bo_ok = 0;
+var bo_calls = 0;
+for (var sp = 0; sp < PRANI_SP_COUNT; sp += 1) {
+    for (var voc = 0; voc < PRANI_VOC_COUNT; voc += 1) {
+        if (species_supports_vocalization(sp, voc) == 0) { continue; }
+        var bend: f64 = cl_border(cl_call(sp, voc, PRANI_INTENT_IDLE, 500));
+        bo_calls = bo_calls + 1;
+        if (bend < 1.5) { bo_ok = bo_ok + 1; } else { cl_say("a click", sp, voc, bend); }
+    }
+}
+assert_eq(bo_calls, 127, "control: every pair a species supports");
+assert_eq(bo_ok, bo_calls, "and no border between blocks bends more than 1.5 times what the sound does");
+assert_eq(cl_begins(cl_call(PRANI_SP_WOLF, PRANI_VOC_HOWL, PRANI_INTENT_IDLE, 3000)), 0,
+  "no block of a wolf's howl begins with its loudest sample (2.4.0: most, up to 10 times as loud)");
+assert_eq(cl_begins(cl_call(PRANI_SP_DOG, PRANI_VOC_HOWL, PRANI_INTENT_IDLE, 3000)), 0, "nor of a dog's");
+assert_eq(cl_begins(cl_call(PRANI_SP_CAT, PRANI_VOC_HOWL, PRANI_INTENT_IDLE, 600)), 0, "nor of a meow");
+
+# ================================================================
+test_group("all voices are at one level");
+# cl_loudest(v) -- the RMS of the loudest tenth of a second, in dB: of a cricket, whose
+# call has a pause, as of any other.
+fn cl_loudest(v): f64 {
+    var w = CL_SR / 10;
+    if (vec_len(v) <= w) { return cl_db(cl_rms(v, 0, vec_len(v))); }
+    var sum: f64 = 0.0;
+    var most: f64 = 0.0;
+    for (var i = 0; i < vec_len(v); i += 1) {
+        sum = sum + cl_at(v, i) * cl_at(v, i);
+        if (i >= w) { sum = sum - cl_at(v, i - w) * cl_at(v, i - w); }
+        if (i >= w - 1) { most = f64_max(most, sum); }
+    }
+    return cl_db(f64_sqrt(most / f64_from(w)));
+}
+# The calls that each species is known for, at every intent, as long as each is known to
+# be: 35 to 47 dB apart at 2.4.0, 4.7 to 5.3 now. A roar is 3 dB over the others, since it
+# is a voice and a tone as loud as it.
+for (var it = 0; it < PRANI_INTENT_COUNT; it += 1) {
+    var lo: f64 = 1000.0;
+    var hi: f64 = 0.0 - 1000.0;
+    for (var sp = 0; sp < PRANI_SP_COUNT; sp += 1) {
+        var known = species_bout_template(sp);
+        var ms = pr_to(pr_mul(CallBout_call_duration(known), pr_from(1000)));
+        var l: f64 = cl_loudest(cl_call(sp, CallBout_vocalization(known), it, ms));
+        lo = f64_min(lo, l);
+        hi = f64_max(hi, l);
+    }
+    assert(hi - lo < 6.0, "what the 13 species are known for lies within 6 dB, at one intent");
+    if (hi - lo >= 6.0) { cl_say("apart by (at intent, of 7)", it, PRANI_INTENT_COUNT, hi - lo); }
+}
+# And every call of every species, the middle half of it, but for the cricket's, which is
+# silent there: 58 dB apart at 2.4.0, 6.1 now.
+var ev_lo: f64 = 1000.0;
+var ev_hi: f64 = 0.0 - 1000.0;
+for (var sp = 0; sp < PRANI_SP_COUNT; sp += 1) {
+    for (var voc = 0; voc < PRANI_VOC_COUNT; voc += 1) {
+        if ((species_supports_vocalization(sp, voc) == 0) | (sp == PRANI_SP_CRICKET)) { continue; }
+        var x = cl_call(sp, voc, PRANI_INTENT_IDLE, 500);
+        var l: f64 = cl_db(cl_rms(x, vec_len(x) / 4, 3 * vec_len(x) / 4));
+        ev_lo = f64_min(ev_lo, l);
+        ev_hi = f64_max(ev_hi, l);
+    }
+}
+assert(ev_hi - ev_lo < 7.0, "and all that any of them can do within 7");
+if (ev_hi - ev_lo >= 7.0) { cl_say("apart by", PRANI_SP_COUNT, PRANI_VOC_COUNT, ev_hi - ev_lo); }
+# How long a call is does not change how loud it is: 0.25 dB at most.
+var ln_ok = 0;
+for (var sp = 0; sp < PRANI_SP_COUNT; sp += 1) {
+    var voc = CallBout_vocalization(species_bout_template(sp));
+    if (sp == PRANI_SP_CRICKET) { ln_ok = ln_ok + 1; continue; }
+    var a = cl_call(sp, voc, PRANI_INTENT_IDLE, 150);
+    var b = cl_call(sp, voc, PRANI_INTENT_IDLE, 3000);
+    var by: f64 = cl_db(cl_rms(a, 0, vec_len(a)) / cl_rms(b, 0, vec_len(b)));
+    if (f64_abs(by) < 1.0) { ln_ok = ln_ok + 1; } else { cl_say("a short one is louder by", sp, voc, by); }
+}
+assert_eq(ln_ok, PRANI_SP_COUNT, "a call of 0.15 s is as loud as one of 3 s, within 1 dB");
+
+# ================================================================
+test_group("a voice is as loud as what goes with it");
+# cl_tone(v, hz) -- the amplitude of a steady tone of `hz` in the middle half of a call.
+fn cl_tone(v, hz: f64): f64 {
+    var from = vec_len(v) / 4;
+    var to = 3 * vec_len(v) / 4;
+    var c: f64 = 0.0;
+    var s: f64 = 0.0;
+    for (var i = from; i < to; i += 1) {
+        var at: f64 = 6.283185307179586 * hz * f64_from(i) / f64_from(CL_SR);
+        c = c + cl_at(v, i) * f64_cos(at);
+        s = s + cl_at(v, i) * f64_sin(at);
+    }
+    return 2.0 * f64_sqrt(c * c + s * s) / f64_from(to - from);
+}
+# cl_over(sp) -- in a roar of 2 s, how loud all that is not the subharmonic is over the
+# subharmonic, in dB: the voice, for the chaos and a dragon's breath are 10 dB below it.
+# 0.7 to 1.2 now; at 2.4.0 -7 to -11, and all of that chaos and breath.
+# The tone is an octave below the pitch that the call is made at, and does not move.
+fn cl_over(sp): f64 {
+    var x = cl_call(sp, PRANI_VOC_ROAR, PRANI_INTENT_IDLE, 2000);
+    var f0: f64 = pr_to64(crvoice_effective_f0(crvoice_new(sp)));
+    var tone: f64 = cl_tone(x, f0 / 2.0) / 1.4142135623730951;
+    var all: f64 = cl_rms(x, vec_len(x) / 4, 3 * vec_len(x) / 4);
+    return cl_db(f64_sqrt(all * all - tone * tone) / tone);
+}
+for (var k = 0; k < 3; k += 1) {
+    var sp = PRANI_SP_LION;
+    if (k == 1) { sp = PRANI_SP_CROCODILIAN; }
+    if (k == 2) { sp = PRANI_SP_DRAGON; }
+    var over: f64 = cl_over(sp);
+    assert(f64_abs(over) < 3.0, "in a roar the voice is as loud as its subharmonic, within 3 dB");
+    if (f64_abs(over) >= 3.0) { cl_say("the voice over its tone, dB", sp, PRANI_VOC_ROAR, over); }
+}
+
+# ================================================================
+test_group("no call passes full scale");
+# At full effort, every call of every species at every intent. At 2.4.0 153 of the 889 did,
+# up to 1.43: the tones that go with a roar, in the voice of whoever shouts.
+var fs_most: f64 = 0.0;
+var fs_calls = 0;
+var fs_mark = 0;
+for (var sp = 0; sp < PRANI_SP_COUNT; sp += 1) {
+    for (var voc = 0; voc < PRANI_VOC_COUNT; voc += 1) {
+        if (species_supports_vocalization(sp, voc) == 0) { continue; }
+        for (var it = 0; it < PRANI_INTENT_COUNT; it += 1) {
+            var x = crvoice_vocalize_with_intent(crvoice_with_vocal_effort(crvoice_new(sp), PR_ONE), voc, it,
+              pr_from(CL_SR), pr_div(pr_from(3), pr_from(10)));
+            fs_calls = fs_calls + 1;
+            for (var i = 0; i < vec_len(x); i += 1) { fs_most = f64_max(fs_most, f64_abs(cl_at(x, i))); }
+        }
+    }
+}
+assert_eq(fs_calls, 889, "control: 127 pairs, 7 intents");
+assert(fs_most < 1.0, "the loudest sample of them all is below full scale");
+if (fs_most >= 1.0) { cl_say("peak", PRANI_SP_COUNT, PRANI_VOC_COUNT, fs_most); }
+assert(fs_most > 0.5, "control: and not far below it");
+
+var rc = assert_summary();
+if (rc > 255) { rc = 255; }
+syscall(SYS_EXIT, rc);

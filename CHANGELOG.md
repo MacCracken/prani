@@ -20,6 +20,117 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > The path changed at 2.0.0 because the port created `rust-old/` by moving the
 > Rust aside, so the era decides which form resolves.
 
+## [2.4.1] - 2026-12-30 - a voice that goes on, at one level, in a stream of the whole call
+
+Patch release: three repairs to how prani sounds, found when its animals were first let
+be heard, in kiran. Every voice is heard differently, and a host that made up for the old
+levels has to stop.
+
+No dependency moves: cyrius 6.7.24, svara 3.15.0, naad 2.3.6, hisab 3.6.0, goonj 2.4.0.
+**2,940 assertions / 23 suites, in each format.**
+
+### Fixed
+
+- ⚠ **Every 20 ms the throat began anew**
+  ([ADR-0016](docs/adr/0016-a-voice-goes-on-from-block-to-block.md),
+  [issue](docs/development/issues/2026-12-30-every-20-ms-the-throat-begins-anew.md)). A
+  call is made in blocks, and three things did not go on from one to the next, the first
+  two of them as in the Rust:
+  - **The source restarted.** A call of one pitch was one block over and over, a buzz of
+    50 Hz: neighbouring blocks of a dog's growl were 1.00 alike, and are −0.41 now at
+    210 Hz and 0.88 at 300. A tract starts its source once, and it runs until
+    `crtract_reset`.
+  - **What rang in the mouth was silenced** wherever the mouth moved: the howl and the
+    whine of a cat, the howls of the canids, every call of a bird. 106 of 149 blocks of a
+    wolf's howl began with their loudest sample, up to 10 times as loud as the rest.
+    `crtract_set_formant_blend` keeps what rings (`svara_tract_retarget`), also with a
+    formant placed in band.
+  - **A bird's two tones above 2 kHz jumped** when their pitch changed. Each adds up its
+    phase now.
+- ⚠ **Voices lay 58 dB apart, and the tone that goes with a roar drowned it**
+  ([ADR-0017](docs/adr/0017-all-voices-at-one-level.md),
+  [issue](docs/development/issues/2026-12-30-voices-lie-40-db-apart.md)). Each voice is
+  brought to an RMS of 0.3 before anything is added to it, measured once a call on the
+  call in miniature, and the whole is multiplied by 0.25. The calls that the species are
+  known for lie within 5.3 dB of each other at any one intent, from 35 to 47, and in a roar
+  the voice is as loud as its subharmonic, from 44 dB under it. The ADR has the level of
+  each species and call, before and after. No call passes full scale: at full effort the
+  loudest sample is 0.87, where 153 of 889 calls went up to 1.43.
+- ⚠ **A stream is the whole call**
+  ([ADR-0018](docs/adr/0018-a-stream-is-the-whole-call.md),
+  [issue](docs/development/issues/2026-12-30-a-stream-of-the-whole-call.md)). It left out
+  how the mouth moves, the subharmonic, the dragon's breath, the second voice of a howl,
+  the notch, the trill and the envelope, and purred at 27 Hz whatever the size of the cat.
+  Its samples are `crvoice_vocalize_with_intent`'s now, to the last bit, since that drains
+  a stream: there is one loop.
+- **A stream's tilt is its voice's own.** It read the species' row, which differs for a
+  voice whose document says so.
+- **A purr in blocks is the purr in one call, in the f32 build.** Its phase was rounded at
+  each block, which moved the draws of its noise.
+
+### Added
+
+- `stream_plan(voice, voc, is_cat_purr, modifiers, sample_rate, total_samples)` and
+  `stream_drain(stream)` (`src/stream.cyr`): a stream for arguments that were checked, and
+  all that is left of one in a new vec.
+- `crvoice_add_subharmonics(samples, start, total, sub_f0, rng, sample_rate)`,
+  `crvoice_add_fire_breath(samples, start, total, fire_amp, rng, sample_rate)` and
+  `crvoice_add_second_voice(samples, start, total, second_f0, sample_rate)`
+  (`src/voice.cyr`): what a call adds to its voice, for a piece of it.
+- `crvoice_apply_nasal_antiformant_from(samples, sample_rate, nasal_len, start, state)`,
+  `crvoice_apply_am_pattern_from(samples, voc, sample_rate, start)`,
+  `crvoice_apply_vocalization_envelope_from(samples, voc, start, len)` and
+  `crvoice_nasal_len(total, nasal_fraction)`: the notch, the trill and the envelope, for a
+  piece of a call. The forms for a whole buffer call them.
+- `crtract_restart(tract)`: a tract as `crtract_new` leaves it, in the storage it has.
+  `crtract_glottal_next`, `crtract_shape` and `prani_rng_seed(rng, seed)` are what it and
+  the above are made of.
+- A tract's JSON has `"tone1"` and `"tone2"`, the phases of a bird's two tones. A document
+  without them reads as before.
+
+### Changed
+
+- ⚠ **`crtract_synthesize` and its kind go on where the last render ended**, the source
+  included. `crtract_reset` is the way to begin again.
+- **A block is 5 ms**, from 20 (ADR-0016). A meow of 0.6 s climbed in semitones, and now
+  moves by 7 Hz at a time. A fill renders at most 5 ms more than it hands over.
+- **`PR_TR_EXC_GAIN` is −3.56 dB**, from −3.78, solved again by ADR-0007's method for a
+  source that goes on. It is the level of a tract driven directly. A call has its own.
+- **`stream_new` reports a rate with no room for the pitch of a layer**, as the whole call
+  does, with `PRANI_ERR_INVALID_TRACT`.
+- **A raptor's roar and rumble of 0.05 s are refused at 8 kHz**, as longer ones were: they
+  rise past Nyquist between two of the old blocks.
+
+### Tests and gates
+
+- `tests/calls.tcyr` is new, and asks what a listener would notice: that a growl is not one
+  block again and again, that nothing clicks where two blocks meet, that all voices are at
+  one level, that a voice is as loud as what goes with it, and that nothing passes full
+  scale. It compiles against 2.4.0, where 18 of its 22 assertions fail.
+- `tests/stream.tcyr` holds each of the 127 pairs of species and call, streamed, to the
+  whole call, and both to the call put together from its public parts over a whole buffer,
+  bit for bit. That replaces the check of a stream against what a stream was.
+- `tests/tract.tcyr` holds a render in blocks to the render in one call for each kind of
+  source, the resonators' state across a move of the mouth, a restarted tract to a new one,
+  and the two tones' phases to the exact ones after 10 s. The group that held each block to
+  a new source, which was the fault, now asks for the restart.
+- `tests/layers.tcyr`: all 15 levels are recorded again. `tests/voice.tcyr`'s 56 reference
+  renders have a call's level divided out, so that they still hold the tract's gain.
+- The new loop was held to the old one with the first repair in it and the level left out:
+  5,334 calls at six rates, bit for bit, in each format.
+- Every suite passes in both formats on aarch64 too, under qemu. Of 18 mutants of the
+  changed code, one condition or call each, every one fails a suite.
+
+### Performance
+
+A call costs 4/30 s of its voice more than it did, for its level: 10 million instructions,
+0.63 ms on a Ryzen 7 5800H at 44.1 kHz. In a stream, `stream_new` pays that. Seven rounds,
+alternating with 2.4.0, the fastest of each, at a load of 5 to 7 on 16 threads: a 1 s wolf
+howl takes 8.36 ms, from 7.26 (1.15×), a 0.5 s purr 3.04, from 2.08 (1.46×), and a 1 s
+stream of a howl 8.26, from 5.08 (1.63×), since it makes the whole call now. The bench
+suite runs 30,369 million instructions, from 23,370. Per benchmark: `docs/benchmarks.md`.
+A 1 s howl retains 358,192 B, from 363,144, and a fill still nothing.
+
 ## [2.4.0] - cyrius 6.7.24, and one allocation per buffer
 
 Minor release: prani moves to cyrius 6.7.24 and to the dependency set built on it. Three

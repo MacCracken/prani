@@ -53,11 +53,14 @@ Specifically, and in this order:
 
 1. `sample_rate`, `phase`, the `PrRng` state/inc, and the `DcBlocker`
    `x_prev`/`y_prev`/`r` round-trip as **exact f64 bit patterns**. Nothing is
-   lost and nothing is approximated.
+   lost and nothing is approximated. *Added since:* the sample clock (2.2.1, ADR-0009)
+   and the phases of a syrinx's two tones (2.4.1,
+   [ADR-0016](0016-a-voice-goes-on-from-block-to-block.md)).
 2. The svara `VocalTract` and the naad noise filter are **rebuilt** from the
    round-tripped `SpeciesParams`, not restored. Their *response* is bit-identical
    to the original's — it is a pure function of the params — but their **in-flight
-   filter memory is cleared**.
+   filter memory is cleared**. *Since 2.4.1* the glottal source goes on from render to
+   render, and it is svara's too, so in a restored tract it begins anew.
 
 The observable consequence, stated plainly because a consumer will hit it: a
 tract serialized mid-call and restored **resumes with cleared filter memory**, so

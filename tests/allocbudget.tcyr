@@ -167,6 +167,15 @@ while (ab_i < 11) { stream_fill_buffer(ab_cr, ab_buf); ab_i = ab_i + 1; }
 assert_eq(alloc_used() - ab_m0, 0, "a syringeal stream: 0 B as well");
 assert_neq(CreatureTract_glottal(SynthStream_tract(ab_cr)), 0, "control: and it renders through a glottal source");
 assert_eq(stream_samples_rendered(ab_cr), 5632, "control: the fills rendered");
+# 2.4.1 (ADR-0018): a stream renders all that a call is. A dragon's roar has the most of
+# it, two layers with a generator each, and a cat's meow a mouth and a notch.
+var ab_dr = stream_new(crvoice_new(PRANI_SP_DRAGON), PRANI_VOC_ROAR, PRANI_INTENT_IDLE, AB_SR, PR_ONE);
+var ab_me = stream_new(crvoice_new(PRANI_SP_CAT), PRANI_VOC_HOWL, PRANI_INTENT_IDLE, AB_SR, PR_ONE);
+ab_m0 = alloc_used();
+while (stream_is_finished(ab_dr) == 0) { stream_fill_buffer(ab_dr, ab_buf); }
+while (stream_is_finished(ab_me) == 0) { stream_fill_buffer(ab_me, ab_buf); }
+assert_eq(alloc_used() - ab_m0, 0, "a dragon's roar and a meow, from their first sample to their last: 0 B");
+assert_eq(stream_last_error(ab_dr) | stream_last_error(ab_me), PRANI_ERR_NONE, "control: neither stream failed");
 
 # ================================================================
 # BATCH SYNTHESIS -- allocation here scales with the audio produced, which is
@@ -221,7 +230,7 @@ assert_eq(ab_sv, 100, "control: and it answered every call");
 
 # A howl's formant transition allocated a FormantBlend, two 3-slot vecs and an
 # unchecked svara target on every 20 ms block. Measured over 1 s at 44.1 kHz:
-# 1,117,600 B at 2.1.2, 1,095,760 at 2.3.3, 363,144 since 2.4.0. The howl and the growl
+# 1,117,600 B at 2.1.2, 1,095,760 at 2.3.3, 363,144 at 2.4.0, 358,192 now. The howl and the growl
 # run the same block loop, the growl without a transition, so their costs now differ by
 # the one-off contour and its storage, not by a per-block term.
 var ab_hw = crvoice_new(PRANI_SP_WOLF);
@@ -308,7 +317,8 @@ fn ab_render(sp, voc) {
     assert_eq(vec_len(out), 44100, "control: it rendered a second");
     return used - ab_vec(44100);
 }
-# The rest is the tract, svara's filters and the 20 ms block: 10,320 B for the howl.
+# The rest is the tract, svara's filters and the 5 ms block: 5,368 B for the howl (10,320
+# at 2.4.0, whose block was 20 ms).
 # Growing by doubling costs 732,616 more.
 assert_lte(ab_render(PRANI_SP_WOLF, PRANI_VOC_HOWL), 12288, "a 1 s howl: its samples and at most 12 KB");
 assert_lte(ab_render(PRANI_SP_CROW, PRANI_VOC_SCREECH), 12288, "a 1 s screech");

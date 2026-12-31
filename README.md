@@ -23,6 +23,7 @@ Procedural synthesis of non-human voices: wolves, cats, lions, birds, snakes, in
 - **Dragon fire-breath** noise component
 - **Spatial audio**: Doppler shift, distance attenuation with atmospheric HF absorption
 - **Sequencing**: call bouts, phrases, multi-voice chorus synthesis
+- **Streaming**: the same call, to the last bit, a few milliseconds at a time, for an audio callback or a game's frame
 - **11 built-in voice presets**: Alpha Wolf, Wolf Pup, House Cat, Kitten, Male Lion, Ancient/Young Dragon, Bald Eagle, Raven, Field Cricket, American Alligator
 - **Emotion & fatigue** drive: valence/arousal → vocalization + intent + effort; vocal fatigue + alarm habituation
 
@@ -93,7 +94,7 @@ include "lib/prani.cyr"
 ```toml
 [deps.prani]
 git = "https://github.com/MacCracken/prani.git"
-tag = "2.4.0"
+tag = "2.4.1"
 modules = ["dist/prani.cyr"]
 ```
 

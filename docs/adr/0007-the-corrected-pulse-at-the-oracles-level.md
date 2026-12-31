@@ -47,6 +47,12 @@ by this ADR's method against the same 56 renders and 2.1.1's levels, when the fo
 began to render their specified widths: the gain is −3.78 dB, from +7.37, and the 56
 spread from −4.9 to +7.9 dB around it.
 
+*Re-solved in 2.4.1 by [ADR-0016](0016-a-voice-goes-on-from-block-to-block.md),* by the same
+method, when a voice began to go on from block to block: the gain is −3.56 dB, and the 56
+spread from −4.8 to +7.9 dB. It is the level at which a tract renders. A call is brought to
+one level after it ([ADR-0017](0017-all-voices-at-one-level.md)), which ends the spread that
+this ADR accepts below.
+
 1. **The oracle's excitation, exactly.** svara's mix is linear in its breathiness
    b′, with the pulse at peak g. So prani hands svara `b′ = g·b / (1 − b + g·b)` and
    scales each sample by `(1 − b + g·b) / g`. The tract then hears

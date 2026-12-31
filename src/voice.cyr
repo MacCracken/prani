@@ -1,13 +1,17 @@
 # voice.cyr -- creature voice: species + individual variation + synthesis.
 # Ports 2.0.3:rust-old/src/voice.rs (the largest prani module, 705 lines). A
 # CreatureVoice is an instance of a Species with individual characteristics
-# (f0 offset, size, breathiness/jitter/shimmer, vocal effort) and the big
-# vocalize_with_intent orchestration that drives the CreatureTract through a
-# per-block synthesis loop plus a chain of post-processing effects.
+# (f0 offset, size, breathiness/jitter/shimmer, vocal effort), and here is what a
+# call of one is made of: its pitch and formant contours, the layers it adds to the
+# voice, the notch, the trill and the envelope. The loop that puts them together is
+# stream_render_block (src/stream.cyr, 2.4.1, ADR-0018); crvoice_vocalize_with_intent
+# plans a stream and drains it.
 #
 # Requires (from the build/test unit, in dependency order): stdlib alloc/vec/
 # math, hisab (ease_in_out_smooth), goonj, naad, svara, error.cyr, rng.cyr,
-# dsp.cyr, vocalization.cyr, sequence.cyr, species.cyr, bridge.cyr, tract.cyr.
+# dsp.cyr, vocalization.cyr, sequence.cyr, species.cyr, bridge.cyr, tract.cyr; and
+# stream.cyr after it, whose stream_plan and stream_drain are called ahead of their
+# definition, as sequence.cyr calls crvoice_vocalize_with_intent.
 # Module files carry no `include` lines -- the entry orders them.
 #
 # NAMING (flat-namespace prefix): EVERY top-level fn here is `crvoice_`-prefixed
@@ -26,8 +30,8 @@
 # so the builders mutate the struct in place (the breathiness/jitter/shimmer
 # builders mutate the *params* ptr the voice holds) and return the same self ptr.
 # Callers chain `v = crvoice_with_size(crvoice_new(...), s)` exactly as in Rust.
-# vocalize_with_intent must NOT mutate the voice's own params, so it allocates a
-# FRESH SpeciesParams copy (crvoice_clone_params) before adjusting breathiness.
+# A call must NOT mutate the voice's own params, so stream_plan allocates a FRESH
+# SpeciesParams copy (crvoice_clone_params) before adjusting breathiness.
 #
 # RESULT convention: crvoice_vocalize / crvoice_vocalize_with_intent return a
 # heap vec ptr (large positive) on success, or a NEGATIVE PRANI_ERR_* on failure.
@@ -45,7 +49,7 @@
 # numeric input with a negative PRANI_ERR_* rather than returning an empty or
 # all-NaN buffer as a success. The ranges, and where each one comes from:
 #
-#   sample_rate    finite, > 0        divisor in this module's OWN post-processing
+#   sample_rate    finite, > 0        divisor in the post-processing
 #                                     (t_sec = i/sample_rate, the nasal notch's
 #                                     r/theta, the trill AM clock). NOT a
 #                                     threshold: svara stays the sole authority
@@ -85,7 +89,6 @@
 var PR_V_0_3   = 0x3E99999A;           # 0.3
 var PR_V_1_2   = 0x3F99999A;           # 1.2
 var PR_V_0_5   = 0x3F000000;           # 0.5
-var PR_V_6_0   = 0x40C00000;           # 6.0
 var PR_V_0_15  = 0x3E19999A;           # 0.15
 var PR_V_0_1   = 0x3DCCCCCD;           # 0.1
 var PR_V_0_85  = 0x3F59999A;           # 0.85
@@ -115,12 +118,10 @@ var PR_V_20_0  = 0x41A00000;           # 20.0  trill AM rate (Hz)
 var PR_V_0_08  = 0x3DA3D70A;           # 0.08  roar envelope attack fraction
 var PR_V_0_03  = 0x3CF5C28F;           # 0.03  screech envelope attack fraction
 var PR_V_0_05  = 0x3D4CCCCD;           # 0.05  jitter clamp ceiling / short-call attack+release
-var PR_V_0_02  = 0x3CA3D70A;           # 0.02  synthesis block duration (20ms)
 #else
 var PR_V_0_3   = 0x3fd3333333333333;   # 0.3
 var PR_V_1_2   = 0x3ff3333333333333;   # 1.2
 var PR_V_0_5   = 0x3fe0000000000000;   # 0.5
-var PR_V_6_0   = 0x4018000000000000;   # 6.0
 var PR_V_0_15  = 0x3fc3333333333333;   # 0.15
 var PR_V_0_1   = 0x3fb999999999999a;   # 0.1
 var PR_V_0_85  = 0x3feb333333333333;   # 0.85
@@ -150,7 +151,6 @@ var PR_V_20_0  = 0x4034000000000000;   # 20.0  trill AM rate (Hz)
 var PR_V_0_08  = 0x3fb47ae147ae147b;   # 0.08  roar envelope attack fraction
 var PR_V_0_03  = 0x3f9eb851eb851eb8;   # 0.03  screech envelope attack fraction
 var PR_V_0_05  = 0x3fa999999999999a;   # 0.05  jitter clamp ceiling / short-call attack+release
-var PR_V_0_02  = 0x3f947ae147ae147b;   # 0.02  synthesis block duration (20ms)
 #endif
 
 # The builders' ceilings for jitter and shimmer, 0.05 and 0.1. In f32 they are rounded
@@ -631,9 +631,8 @@ fn crvoice_formant_transition_at(self, t) {
 }
 
 # formant_transition_at_into(self, t, out) -- the same, written into a caller-owned
-# FormantBlend and returning it. Allocates nothing: the vocalize block loop keeps
-# one FormantBlend for the whole call (2.2.0), where it used to allocate one per
-# 20 ms block.
+# FormantBlend and returning it. Allocates nothing: a stream keeps one FormantBlend
+# for the whole call (2.2.0), where the loop used to allocate one per block.
 #must_use
 fn crvoice_formant_transition_at_into(self, t, out) {
     if (self <= 0) { return prani_handle_code(self, PRANI_ERR_INVALID_VOCALIZATION); }   # ADR-0008
@@ -809,36 +808,51 @@ fn crvoice_nasal_phase_fraction(voc, species) {
 #     for any n. The port transcribed it as `while (i < nasal_len)` with no
 #     such stop, so a nasal_fraction above 1.0 indexed past the end and
 #     terminated the process ("vec: index out of bounds", measured at fraction
-#     2.0 on a 100-sample buffer). The iteration bound is now clamped to len --
-#     in f64, BEFORE the f64_to, so an overflowing product lands on len the way
-#     the oracle's saturating `as usize` does. The FADE DENOMINATOR stays the
-#     unclamped nasal_len, which is what the oracle divides by; clamping it too
-#     would change the fade curve for fractions above 1.0.
+#     2.0 on a 100-sample buffer). The iteration now ends with the buffer. The
+#     FADE DENOMINATOR stays the unclamped nasal_len, which is what the oracle
+#     divides by; clamping it too would change the fade curve for fractions
+#     above 1.0.
 #  2. sample_rate is a divisor of both notch coefficients: at 0 it makes
 #     theta = inf, cos_theta = sin(inf) = NaN, and every filtered sample NaN.
-#     Reported instead. The internal call site (the post-processing chain in
-#     crvoice_vocalize_with_intent) has already validated both arguments, so
-#     neither guard can fire from there -- it passes 0.1 or 0.2 and a sample rate
-#     that survived the guard at the top of vocalize.
+#     Reported instead.
+#
+# 2.4.1 (ADR-0018): the filter itself is crvoice_apply_nasal_antiformant_from, which a
+# stream runs block by block; this runs it once, over the whole buffer. It ends with the
+# buffer or with the phase, whichever comes first, counting in integers, so neither the
+# oracle's `.take(n)` above nor an f32 length rounded up (2.3.2, audit B2) can lead it
+# past the end.
 fn crvoice_apply_nasal_antiformant(samples, sample_rate, nasal_fraction) {
     if (samples <= 0) { return prani_handle_code(samples, PRANI_ERR_INVALID_VOCALIZATION); }   # ADR-0008
     if (prani_is_positive(sample_rate) == 0) { return PRANI_ERR_INVALID_TRACT; }
     if (prani_is_non_negative(nasal_fraction) == 0) { return PRANI_ERR_INVALID_VOCALIZATION; }
-    var len = vec_len(samples);
-    # nasal_len = (len as f32 * nasal_fraction) as usize -- the fade denominator.
-    var scaled = pr_mul(pr_from(len), nasal_fraction);
-    var nasal_len = pr_to(scaled);
-    if (nasal_len == 0) { return 0; }
-    # take_len = min(nasal_len, len) -- the oracle's `.take(nasal_len)` bound.
-    var take_scaled = scaled;
-    if (pr_gt(take_scaled, pr_from(len))) { take_scaled = pr_from(len); }
-    var take_len = pr_to(take_scaled);
-    # 2.3.2 (audit B2): the bound above compares reals, and in f32 pr_from(len) rounds
-    # to nearest, so past 2^24 it can round UP (16777219 -> 16777220) and the count
-    # come out one past the buffer: the f32 build exited the process with "vec: index
-    # out of bounds" for a fraction of 1.0 on such a buffer. The count is bounded in
-    # integers, after the cast, which is exact in either format.
-    if (take_len > len) { take_len = len; }
+    var state[32];
+    store64(&state, 0);
+    store64(&state + 8, 0);
+    store64(&state + 16, 0);
+    store64(&state + 24, 0);
+    return crvoice_apply_nasal_antiformant_from(samples, sample_rate,
+      crvoice_nasal_len(vec_len(samples), nasal_fraction), 0, &state);
+}
+
+# crvoice_nasal_len(total, nasal_fraction) -- how many samples of a call of `total` are
+# its nasal phase, (total as f32 * nasal_fraction) as usize: what the notch fades over.
+#must_use
+fn crvoice_nasal_len(total, nasal_fraction) {
+    return pr_to(pr_mul(pr_from(total), nasal_fraction));
+}
+
+# apply_nasal_antiformant_from(samples, sample_rate, nasal_len, start, state) -- the
+# notch over those of `samples` that lie in the nasal phase, the first `nasal_len` of a
+# call; samples[0] is number `start` of it. `state` is the filter's last two inputs and
+# outputs, 32 bytes, all 0 at the start of a call, and left for the next piece: a call
+# filtered in pieces is filtered as one (2.4.1). Returns 0, or PRANI_ERR_INVALID_TRACT
+# for an unusable sample rate.
+fn crvoice_apply_nasal_antiformant_from(samples, sample_rate, nasal_len, start, state) {
+    if (samples <= 0) { return prani_handle_code(samples, PRANI_ERR_INVALID_VOCALIZATION); }   # ADR-0008
+    if (prani_is_positive(sample_rate) == 0) { return PRANI_ERR_INVALID_TRACT; }
+    var take_len = nasal_len - start;
+    if (take_len <= 0) { return 0; }
+    if (take_len > vec_len(samples)) { take_len = vec_len(samples); }
 
     var notch_freq = PR_V_250_0;
     var notch_bw = PR_V_80_0;
@@ -854,10 +868,10 @@ fn crvoice_apply_nasal_antiformant(samples, sample_rate, nasal_fraction) {
     var a2 = pr_mul(r, r);
     var b1 = pr_mul(pr_neg(PR_TWO), cos_theta);
 
-    var x1 = 0;
-    var x2 = 0;
-    var y1 = 0;
-    var y2 = 0;
+    var x1 = load64(state);
+    var x2 = load64(state + 8);
+    var y1 = load64(state + 16);
+    var y2 = load64(state + 24);
 
     #ifdef PRANI_F32
     # ADR-0010 (2.3.3): the recursion runs in f64, from the f32 build's own r and
@@ -882,7 +896,7 @@ fn crvoice_apply_nasal_antiformant(samples, sample_rate, nasal_fraction) {
         x1 = x0d;
         y2 = y1;
         y1 = y0d;
-        var fade64 = f64_sub(F64_ONE, f64_div(f64_from(i), nl64));
+        var fade64 = f64_sub(F64_ONE, f64_div(f64_from(start + i), nl64));
         vec_set(samples, i, pr_of64(f64_add(f64_mul(x0d, f64_sub(F64_ONE, fade64)), f64_mul(y0d, fade64))));
         #else
         # y0 = x0 + b1*x1 + x2 - a1*y1 - a2*y2
@@ -894,12 +908,16 @@ fn crvoice_apply_nasal_antiformant(samples, sample_rate, nasal_fraction) {
         y2 = y1;
         y1 = y0;
         # fade = 1 - i/nasal_len ; sample = sample*(1-fade) + y0*fade
-        var fade = pr_sub(PR_ONE, pr_div(pr_from(i), pr_from(nasal_len)));
+        var fade = pr_sub(PR_ONE, pr_div(pr_from(start + i), pr_from(nasal_len)));
         var blended = pr_add(pr_mul(x0, pr_sub(PR_ONE, fade)), pr_mul(y0, fade));
         vec_set(samples, i, blended);
         #endif
         i = i + 1;
     }
+    store64(state, x1);
+    store64(state + 8, x2);
+    store64(state + 16, y1);
+    store64(state + 24, y2);
     return 0;
 }
 
@@ -943,8 +961,14 @@ fn crvoice_tone(f, i, sample_rate) {
 # Returns 0, or PRANI_ERR_INVALID_TRACT for an unusable sample rate: the AM
 # clock is t = i/sample_rate, so a 0 or non-finite rate makes every modulator
 # sin(inf) = NaN and NaNs the whole buffer. Unreachable from the internal call
-# site, which validates sample_rate at the top of vocalize (2.0.5).
+# site, which validates sample_rate first (2.0.5).
 fn crvoice_apply_am_pattern(samples, voc, sample_rate) {
+    return crvoice_apply_am_pattern_from(samples, voc, sample_rate, 0);
+}
+
+# apply_am_pattern_from(samples, voc, sample_rate, start) -- the same for a piece of a
+# call, whose first sample is number `start` of it (2.4.1).
+fn crvoice_apply_am_pattern_from(samples, voc, sample_rate, start) {
     if (samples <= 0) { return prani_handle_code(samples, PRANI_ERR_INVALID_VOCALIZATION); }   # ADR-0008
     if (voc != PRANI_VOC_TRILL) { return 0; }
     if (prani_is_positive(sample_rate) == 0) { return PRANI_ERR_INVALID_TRACT; }
@@ -952,7 +976,7 @@ fn crvoice_apply_am_pattern(samples, voc, sample_rate) {
     var n = vec_len(samples);
     var i = 0;
     while (i < n) {
-        var modulator = pr_add(PR_V_0_65, pr_mul(PR_V_0_35, crvoice_tone(am_rate, i, sample_rate)));
+        var modulator = pr_add(PR_V_0_65, pr_mul(PR_V_0_35, crvoice_tone(am_rate, start + i, sample_rate)));
         vec_set(samples, i, pr_mul(vec_get(samples, i), modulator));
         i = i + 1;
     }
@@ -966,8 +990,14 @@ fn crvoice_apply_am_pattern(samples, voc, sample_rate) {
 # for signature parity). Mutates in place.
 fn crvoice_apply_vocalization_envelope(samples, voc, sample_rate) {
     if (samples <= 0) { return prani_handle_code(samples, PRANI_ERR_INVALID_VOCALIZATION); }   # ADR-0008
-    var len = vec_len(samples);
-    if (len == 0) { return 0; }
+    return crvoice_apply_vocalization_envelope_from(samples, voc, 0, vec_len(samples));
+}
+
+# apply_vocalization_envelope_from(samples, voc, start, len) -- the same for a piece of a
+# call of `len` samples, whose first is number `start` of it (2.4.1). The two ramps go by
+# a sample's number in the call alone.
+fn crvoice_apply_vocalization_envelope_from(samples, voc, start, len) {
+    if (samples <= 0) { return prani_handle_code(samples, PRANI_ERR_INVALID_VOCALIZATION); }   # ADR-0008
 
     # (attack_frac, release_frac) per vocalization type.
     var attack_frac = PR_V_0_1;
@@ -1006,29 +1036,121 @@ fn crvoice_apply_vocalization_envelope(samples, voc, sample_rate) {
     var attack_len = pr_to(pr_mul(pr_from(len), attack_frac));
     var release_len = pr_to(pr_mul(pr_from(len), release_frac));
 
-    # attack ramp over take(min(attack_len, len))
-    var a_lim = attack_len;
-    if (len < a_lim) { a_lim = len; }
     var a_denom = attack_len;
     if (a_denom < 1) { a_denom = 1; }   # attack_len.max(1)
-    var i = 0;
-    while (i < a_lim) {
-        var t = pr_div(pr_from(i), pr_from(a_denom));
-        vec_set(samples, i, pr_mul(vec_get(samples, i), pr_of64(ease_in_out_smooth(pr_to64(t)))));
-        i = i + 1;
-    }
-
-    # release ramp: idx = len-1-i for i in 0..min(release_len, len)
-    var r_lim = release_len;
-    if (len < r_lim) { r_lim = len; }
     var r_denom = release_len;
     if (r_denom < 1) { r_denom = 1; }   # release_len.max(1)
-    var j = 0;
-    while (j < r_lim) {
-        var idx = len - 1 - j;
-        var tr = pr_div(pr_from(j), pr_from(r_denom));
-        vec_set(samples, idx, pr_mul(vec_get(samples, idx), pr_of64(ease_in_out_smooth(pr_to64(tr)))));
-        j = j + 1;
+
+    var n = vec_len(samples);
+    var i = 0;
+    while (i < n) {
+        # attack ramp over the first attack_len samples of the call
+        var k = start + i;
+        if (k < attack_len) {
+            var t = pr_div(pr_from(k), pr_from(a_denom));
+            vec_set(samples, i, pr_mul(vec_get(samples, i), pr_of64(ease_in_out_smooth(pr_to64(t)))));
+        }
+        # release ramp over the last release_len, counted from the end
+        var j = len - 1 - k;
+        if (j < release_len) {
+            var tr = pr_div(pr_from(j), pr_from(r_denom));
+            vec_set(samples, i, pr_mul(vec_get(samples, i), pr_of64(ease_in_out_smooth(pr_to64(tr)))));
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# ---- the layers a call adds to its voice ------------------------------------
+# Each adds to a piece of a call of `total` samples whose first is number `start` of it.
+# What it adds depends on a sample's number and the call's length, and, for the noises,
+# on a generator that goes on from piece to piece, so a call made in pieces is the call
+# made at once. Through 2.4.0 these were loops of crvoice_vocalize_with_intent over the
+# whole call, and a stream left them out (ADR-0018). Their amplitudes are for a voice at
+# the level stream.cyr brings each to (ADR-0017).
+
+# crvoice_add_subharmonics(samples, start, total, sub_f0, rng, sample_rate) -- the tone
+# an octave below that a lion, a dragon and a crocodilian have, with deterministic chaos
+# where it is at its loudest.
+fn crvoice_add_subharmonics(samples, start, total, sub_f0, rng, sample_rate) {
+    if (samples <= 0) { return prani_handle_code(samples, PRANI_ERR_INVALID_VOCALIZATION); }   # ADR-0008
+    if (rng <= 0) { return prani_handle_code(rng, PRANI_ERR_INVALID_VOCALIZATION); }   # ADR-0008
+    var noise_q = crtract_noise_scale(sample_rate);   # ADR-0014
+    var n = vec_len(samples);
+    var i = 0;
+    while (i < n) {
+        var t_norm = pr_div(pr_from(start + i), pr_from(total));
+        var sub_sin = crvoice_tone(sub_f0, start + i, sample_rate);
+        # subharmonic envelope: peaks 0.3-0.7 of the call
+        var sub_env = PR_ONE;
+        if (pr_lt(t_norm, PR_V_0_15)) {
+            sub_env = pr_div(t_norm, PR_V_0_15);
+        } elif (pr_gt(t_norm, PR_V_0_8)) {
+            sub_env = pr_div(pr_sub(PR_ONE, t_norm), PR_V_0_2);
+        }
+        var sub_amp = pr_mul(PR_V_0_4, sub_env);
+        var s = pr_add(vec_get(samples, i), pr_mul(sub_sin, sub_amp));
+        # deterministic chaos during peak (sub_env > 0.6)
+        if (pr_gt(sub_env, PR_V_0_6)) {
+            var chaos_intensity = pr_div(pr_sub(sub_env, PR_V_0_6), PR_V_0_4);
+            var chaos_draw = pr_mul(prani_rng_next_f32(rng), noise_q);   # ADR-0014
+            var chaos_noise = pr_mul(pr_mul(chaos_draw, PR_V_0_15), chaos_intensity);
+            s = pr_add(s, chaos_noise);
+        }
+        vec_set(samples, i, s);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# crvoice_add_fire_breath(samples, start, total, fire_amp, rng, sample_rate) -- a
+# dragon's breath: broadband turbulent noise of amplitude `fire_amp`.
+fn crvoice_add_fire_breath(samples, start, total, fire_amp, rng, sample_rate) {
+    if (samples <= 0) { return prani_handle_code(samples, PRANI_ERR_INVALID_VOCALIZATION); }   # ADR-0008
+    if (rng <= 0) { return prani_handle_code(rng, PRANI_ERR_INVALID_VOCALIZATION); }   # ADR-0008
+    var noise_q = crtract_noise_scale(sample_rate);   # ADR-0014
+    var n = vec_len(samples);
+    var i = 0;
+    while (i < n) {
+        var t_norm = pr_div(pr_from(start + i), pr_from(total));
+        var fire_env = PR_ONE;
+        if (pr_lt(t_norm, PR_V_0_2)) {
+            fire_env = pr_div(t_norm, PR_V_0_2);
+        } elif (pr_gt(t_norm, PR_V_0_8)) {
+            fire_env = pr_div(pr_sub(PR_ONE, t_norm), PR_V_0_2);
+        }
+        var noise = pr_mul(prani_rng_next_f32(rng), noise_q);   # ADR-0014
+        vec_set(samples, i, pr_add(vec_get(samples, i), pr_mul(pr_mul(noise, fire_amp), fire_env)));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# crvoice_add_second_voice(samples, start, total, second_f0, sample_rate) -- biphonation:
+# the second, independent pitch in the middle of a canid's howl or whine.
+fn crvoice_add_second_voice(samples, start, total, second_f0, sample_rate) {
+    if (samples <= 0) { return prani_handle_code(samples, PRANI_ERR_INVALID_VOCALIZATION); }   # ADR-0008
+    var n = vec_len(samples);
+    var i = 0;
+    while (i < n) {
+        var bipho_sin = crvoice_tone(second_f0, start + i, sample_rate);
+        var t_norm = pr_div(pr_from(start + i), pr_from(total));
+        # biphonation appears in the middle: t_norm in [0.3, 0.8]
+        var bipho_env = 0;
+        if (pr_ge(t_norm, PR_V_0_3)) {
+            if (pr_le(t_norm, PR_V_0_8)) {
+                var mid = pr_div(pr_sub(t_norm, PR_V_0_3), PR_V_0_5);
+                if (pr_lt(mid, PR_V_0_3)) {
+                    bipho_env = pr_div(mid, PR_V_0_3);
+                } elif (pr_gt(mid, PR_V_0_7)) {
+                    bipho_env = pr_div(pr_sub(PR_ONE, mid), PR_V_0_3);
+                } else {
+                    bipho_env = PR_ONE;
+                }
+            }
+        }
+        vec_set(samples, i, pr_add(vec_get(samples, i), pr_mul(pr_mul(bipho_sin, PR_V_0_15), bipho_env)));
+        i = i + 1;
     }
     return 0;
 }
@@ -1037,10 +1159,10 @@ fn crvoice_apply_vocalization_envelope(samples, voc, sample_rate) {
 
 # synthesize_cat_purr(self, sample_rate, num_samples, modifiers) -- special
 # 25-30 Hz laryngeal-muscle-cycling purr path. purr_f0 = clamp(27/size_scale,
-# 20, 35). Amplitude = amplitude_scale * effort_amp; then the purr envelope.
+# 20, 35). Amplitude = amplitude_scale * effort_amp; then the purr envelope. Since
+# 2.4.1 it is a stream drained, as every call is (ADR-0018).
 # Returns a vec ptr on success, or a NEGATIVE PRANI_ERR_*: crtract_new may
-# reject the sample rate, and since 2.0.5 crtract_synthesize_purr is fallible
-# too (it guards purr_f0 and num_samples). Both returns are checked below.
+# reject the sample rate, for one.
 #
 # 2.0.5 guards. This is a public entry point in its own right, not only the
 # PURR arm of vocalize_with_intent, so it re-checks what that path checks:
@@ -1058,25 +1180,9 @@ fn crvoice_synthesize_cat_purr(self, sample_rate, num_samples, modifiers) {
     # 2.2.1 (audit A1): effort multiplies every sample of the purr.
     if (prani_in_range(CreatureVoice_vocal_effort(self), 0, PR_ONE) == 0) { return PRANI_ERR_INVALID_SPECIES; }
     if (modifiers <= 0) { return prani_handle_code(modifiers, PRANI_ERR_INVALID_VOCALIZATION); }   # ADR-0008
-    var tract = crtract_new(CreatureVoice_params(self), sample_rate);
-    if (prani_is_err(tract) == 1) { return tract; }
-    # purr f0 25-30 Hz, size-scaled; larger cat = slightly lower purr.
-    var purr_f0 = pr_clamp(pr_div(pr_from(27), CreatureVoice_size_scale(self)),
-      pr_from(20), pr_from(35));
-    var samples = crtract_synthesize_purr(tract, num_samples, purr_f0);
-    # 2.0.5 made this fallible. The guards above make its arguments valid TODAY,
-    # but "the caller already proved it" is precisely the assumption ADR-0001
-    # was written about -- vec_len() on a negative code dereferences garbage.
-    # Propagate instead of trusting a proof that lives in another function.
-    if (prani_is_err(samples) == 1) { return samples; }
-    # amplitude scaling from intent x vocal effort
-    var effort_amp = pr_add(PR_V_0_3, pr_mul(CreatureVoice_vocal_effort(self), PR_V_1_2));
-    var amp = pr_mul(IntentModifiers_amplitude_scale(modifiers), effort_amp);
-    prani_vec_scale(samples, amp);
-    # purr envelope: gentle fade-in/fade-out
-    var e_penv = crvoice_apply_vocalization_envelope(samples, PRANI_VOC_PURR, sample_rate);
-    if (prani_is_err(e_penv) == 1) { return e_penv; }
-    return samples;
+    var stream = stream_plan(self, PRANI_VOC_PURR, 1, modifiers, sample_rate, num_samples);
+    if (prani_is_err(stream) == 1) { return stream; }
+    return stream_drain(stream);
 }
 
 # ---- vocalize / vocalize_with_intent ----------------------------------------
@@ -1089,11 +1195,9 @@ fn crvoice_vocalize(self, voc, sample_rate, duration) {
     return crvoice_vocalize_with_intent(self, voc, PRANI_INTENT_IDLE, sample_rate, duration);
 }
 
-# vocalize_with_intent(self, voc, intent, sample_rate, duration) -- the big
-# orchestration. Validates the species can produce the vocalization, applies
-# intent + vocal-effort modulations, runs the per-block tract synthesis loop,
-# then the post-processing effect chain (subharmonics/chaos, fire-breath,
-# biphonation, nasal anti-formant, AM, spectral tilt, amplitude, envelope).
+# vocalize_with_intent(self, voc, intent, sample_rate, duration) -- a whole call.
+# Validates the species can produce the vocalization, plans the call
+# (stream_plan, src/stream.cyr) and drains it into one buffer (stream_drain).
 # Returns a vec ptr on success or a negative PRANI_ERR_* on failure.
 #
 # 2.0.5 -- this is where the module's input ranges are enforced (see the RANGES
@@ -1156,7 +1260,6 @@ fn crvoice_vocalize_with_intent(self, voc, intent, sample_rate, duration) {
 
     var modifiers = prani_intent_modifiers(intent);
     if (prani_is_err(modifiers) == 1) { return modifiers; }   # PRANI_ERR_ALLOC (2.2.0)
-    var f0 = pr_mul(eff_f0, IntentModifiers_pitch_scale(modifiers));
     var effective_duration = pr_mul(duration, IntentModifiers_duration_scale(modifiers));
     # num_samples = (effective_duration * sample_rate) as usize -- ranged BEFORE
     # the cast, because the result is one vec, and no vec holds more than VEC_CAP_MAX.
@@ -1167,317 +1270,19 @@ fn crvoice_vocalize_with_intent(self, voc, intent, sample_rate, duration) {
     if (prani_buffer_count_ok(raw_samples) == 0) { return PRANI_ERR_INVALID_VOCALIZATION; }
     var num_samples = pr_to(raw_samples);
 
-    # vocal effort modulations
-    var effort = CreatureVoice_vocal_effort(self);
-    var effort_amp = pr_add(PR_V_0_3, pr_mul(effort, PR_V_1_2));
-    var effort_tilt_offset = pr_mul(pr_sub(effort, PR_V_0_5), PR_V_6_0);        # -3..+3
-    var effort_breathiness_delta = pr_mul(pr_abs(pr_sub(effort, PR_V_0_5)), PR_V_0_3);
-
     # Ports voice.rs `trace!(... "synthesizing creature vocalization")` → sakshi.
     prani_log_debug("prani: synthesizing creature vocalization");
 
-    # cat purr special path (25-30 Hz laryngeal muscle cycling)
+    # 2.4.1 (ADR-0018): the call is its stream, drained: one loop makes both. Through
+    # 2.4.0 this function had the loop and the layers, and the stream a loop of its own
+    # without them.
+    var is_purr = 0;
     if (voc == PRANI_VOC_PURR) {
-        if (species == PRANI_SP_CAT) {
-            return crvoice_synthesize_cat_purr(self, sample_rate, num_samples, modifiers);
-        }
+        if (species == PRANI_SP_CAT) { is_purr = 1; }
     }
-
-    # working copy of params with effort-adjusted breathiness (do NOT mutate the
-    # voice's own params -- Rust cloned; here we allocate a fresh copy).
-    var effort_params = crvoice_clone_params(params);
-    if (prani_is_err(effort_params) == 1) { return effort_params; }   # PRANI_ERR_ALLOC (2.2.0)
-    SpeciesParams_set_breathiness(effort_params,
-      pr_clamp(pr_add(SpeciesParams_breathiness(effort_params), effort_breathiness_delta), 0, PR_ONE));
-
-    var tract = crtract_new(effort_params, sample_rate);
-    if (prani_is_err(tract) == 1) { return tract; }
-
-    # 2.3.2 (audit D1, ADR-0011): the layers below add sources of their own, each an
-    # independent pitch the tract's check never sees: the canid biphonation at 1.78 x
-    # f0 and the subharmonic at 0.5 x f0, both from the unclamped f0 and without the
-    # contour. Through 2.3.1 the biphonation aliased and returned success: a dog at
-    # 8 kHz with its f0 raised to 2000 Hz put its 4984 Hz voice at 3016 Hz, and a
-    # default wolf howling at 1201 Hz put its 712 Hz voice at 489 Hz. Checked after
-    # crtract_new, so a rate svara refuses is still reported as svara's. A call of no
-    # samples renders neither source and is not refused, as the tract's own checks,
-    # which run per block, do not refuse it either.
-    if (num_samples > 0) {
-        if (crvoice_species_is_canid(species) == 1) {
-            if (crvoice_voc_is_howl_or_whine(voc) == 1) {
-                if (crtract_pitch_ok(pr_mul(f0, PR_V_1_78), sample_rate) == 0) { return PRANI_ERR_INVALID_TRACT; }
-            }
-        }
-        if (crvoice_species_has_subharmonics(species) == 1) {
-            if (crtract_pitch_ok(pr_mul(f0, PR_V_0_5), sample_rate) == 0) { return PRANI_ERR_INVALID_TRACT; }
-        }
-    }
-
-    # formant transition contour (0 == None)
-    var formant_contour = crvoice_formant_transition_contour(voc, species);
-    if (prani_is_err(formant_contour) == 1) { return formant_contour; }   # 0 is None; <0 is ALLOC
-
-    # vocalization-specific pitch contour
-    var contour = crvoice_pitch_contour(voc, f0);
-    if (prani_is_err(contour) == 1) { return contour; }   # PRANI_ERR_ALLOC (2.2.0)
-    # block_size = (sample_rate * 0.02) as usize -- 20ms blocks.
-    # DIVERGENCE (ADR-0001): floored at 1. The oracle
-    # (2.0.3:rust-old/src/voice.rs:227-231) computes
-    # `(sample_rate * 0.02) as usize`, which is 0 for any sample_rate < 50, and
-    # then loops `rendered += block_size.min(num_samples - rendered)` -- an
-    # increment of 0, so the loop never terminates. Reproduced: sample_rate=10,
-    # duration=1.0 gives num_samples=10, block_size=0, and the call hangs while
-    # allocating a SynthesisOptions per iteration.
-    var block_size = pr_to(pr_mul(sample_rate, PR_V_0_02));
-    if (block_size < 1) { block_size = 1; }
-    # The first block that renders sizes it (below), so a call refused there keeps no
-    # output buffer.
-    var samples = prani_vec_with_capacity(0);
-    if (samples < 0) { return samples; }   # PRANI_ERR_ALLOC (2.2.0)
-
-    # syringeal source-filter coupling precomputes (species F1..F3 / B1..B3)
-    var is_syringeal = 0;
-    if (SpeciesParams_apparatus(params) == PRANI_APP_SYRINGEAL) { is_syringeal = 1; }
-    var sf0 = SpeciesParams_formant0(params);
-    var sf1 = SpeciesParams_formant1(params);
-    var sf2 = SpeciesParams_formant2(params);
-    var sb0 = SpeciesParams_bandwidth0(params);
-    var sb1 = SpeciesParams_bandwidth1(params);
-    var sb2 = SpeciesParams_bandwidth2(params);
-
-    var num_samples_max = num_samples;
-    if (num_samples_max < 1) { num_samples_max = 1; }   # num_samples.max(1)
-
-    # one reusable SynthesisOptions for the whole block loop (see below)
-    var options = crtract_options_default();
-    if (prani_is_err(options) == 1) { return options; }   # PRANI_ERR_ALLOC (2.2.0)
-    # 2.0.9: reused by every block below. The first render sizes it: no block is longer.
-    var block_buf = prani_vec_with_capacity(0);
-    if (block_buf < 0) { return block_buf; }
-
-    # 2.2.0: the formant-blend storage is allocated ONCE here and rewritten per
-    # block, as `options` and `block_buf` are. Through 2.1.2 every block with a
-    # formant transition allocated a FormantBlend and two 3-slot vecs, and every
-    # syringeal block two more vecs, all kept for the life of the process. Now
-    # the loop allocates nothing of prani's, so a refusal can only come here.
-    var fb_buf = 0;
-    var tf = 0;
-    var tb = 0;
-    if (formant_contour != 0) {
-        fb_buf = prani_alloc(sizeof(FormantBlend));
-        if (fb_buf < 0) { return fb_buf; }
-        tf = prani_vec_with_capacity(3);
-        if (tf < 0) { return tf; }
-        if (prani_vec_push_zeros(tf, 3) < 0) { return PRANI_ERR_ALLOC; }
-        tb = prani_vec_with_capacity(3);
-        if (tb < 0) { return tb; }
-        if (prani_vec_push_zeros(tb, 3) < 0) { return PRANI_ERR_ALLOC; }
-    }
-    var ctf = 0;
-    var ctb = 0;
-    if (is_syringeal == 1) {
-        ctf = prani_vec_with_capacity(3);
-        if (ctf < 0) { return ctf; }
-        if (prani_vec_push_zeros(ctf, 3) < 0) { return PRANI_ERR_ALLOC; }
-        ctb = prani_vec_with_capacity(3);
-        if (ctb < 0) { return ctb; }
-        if (prani_vec_push_zeros(ctb, 3) < 0) { return PRANI_ERR_ALLOC; }
-        # the bandwidths never change across blocks
-        vec_set(ctb, 0, sb0);
-        vec_set(ctb, 1, sb1);
-        vec_set(ctb, 2, sb2);
-    }
-
-    var rendered = 0;
-    while (rendered < num_samples) {
-        var remaining = num_samples - rendered;
-        var block_len = block_size;
-        if (remaining < block_len) { block_len = remaining; }   # block_size.min(remaining)
-        var t = pr_div(pr_from(rendered), pr_from(num_samples_max));
-        var block_f0 = crvoice_pitch_contour_f0_at(contour, t);
-
-        # formant transition if this vocalization has one
-        if (formant_contour != 0) {
-            var fb = crvoice_formant_transition_at_into(formant_contour, t, fb_buf);
-            vec_set(tf, 0, FormantBlend_f0(fb));
-            vec_set(tf, 1, FormantBlend_f1(fb));
-            vec_set(tf, 2, FormantBlend_f2(fb));
-            vec_set(tb, 0, FormantBlend_b0(fb));
-            vec_set(tb, 1, FormantBlend_b1(fb));
-            vec_set(tb, 2, FormantBlend_b2(fb));
-            # The Rust discarded this return (`let _ =`), so a refused block kept the
-            # last block's formants as success. 2.3.2 returns it (audit D3); the
-            # formants are placed in band first, so only a non-finite one is refused.
-            var fb_rc = crtract_set_formant_blend(tract, tf, tb, FormantBlend_blend(fb));
-            if (prani_is_err(fb_rc) == 1) { return fb_rc; }
-        }
-
-        # syringeal source-filter coupling: nudge F1 toward block_f0 (40%).
-        if (is_syringeal == 1) {
-            var coupled_f1 = pr_add(sf0, pr_mul(pr_sub(block_f0, sf0), PR_V_0_4));
-            vec_set(ctf, 0, coupled_f1);
-            vec_set(ctf, 1, sf1);
-            vec_set(ctf, 2, sf2);
-            var cf_rc = crtract_set_formant_blend(tract, ctf, ctb, PR_ONE);
-            if (prani_is_err(cf_rc) == 1) { return cf_rc; }   # audit D3, as above
-        }
-
-        # non-stationary perturbation: jitter/shimmer boost at boundaries + urgency
-        var boundary_boost = PR_ONE;
-        if (pr_lt(t, PR_V_0_1)) {
-            # 1 + (1 - t/0.1) * 0.5
-            boundary_boost = pr_add(PR_ONE,
-              pr_mul(pr_sub(PR_ONE, pr_div(t, PR_V_0_1)), PR_V_0_5));
-        } elif (pr_gt(t, PR_V_0_85)) {
-            # 1 + (t - 0.85)/0.15 * 0.5
-            boundary_boost = pr_add(PR_ONE,
-              pr_mul(pr_div(pr_sub(t, PR_V_0_85), PR_V_0_15), PR_V_0_5));
-        }
-        var perturbation_scale = pr_add(boundary_boost, IntentModifiers_urgency(modifiers));
-
-        # `options` is allocated ONCE above the loop and re-armed per block.
-        # It used to be crtract_options_new(...) per iteration -- one permanently
-        # retained SynthesisOptions per 20 ms of audio under a bump allocator
-        # that never frees (50/second, 2,500 for a 50-second call). Nothing reads
-        # it after crtract_synthesize returns, so reuse is safe.
-        SynthesisOptions_set_subharmonic_amp(options, 0);
-        SynthesisOptions_set_perturbation_scale(options, perturbation_scale);
-        # 2.0.9: `block_buf` is allocated ONCE above the loop and written into,
-        # the same reuse `options` above already gets. crtract_synthesize
-        # allocated a fresh vec per block -- 24 B of header plus the geometric
-        # grows to reach block_len -- so a 1 s call at 44100 retained ~400 KB it
-        # never freed. prani_vec_extend COPIES out of it immediately, so nothing
-        # reads the buffer after this line and reuse is safe.
-        var block = crtract_synthesize_into(tract, block_f0, block_len, options, block_buf);
-        if (prani_is_err(block) == 1) { return block; }
-        # 2.4.0: the length is known, so the output is allocated once, at that length.
-        # Through 2.3.3 it doubled its way up from 16 slots and kept every smaller copy.
-        if (rendered == 0) {
-            var room = prani_vec_reserve(samples, num_samples);
-            if (room < 0) { return room; }   # PRANI_ERR_ALLOC (2.2.0)
-        }
-        var ext_rc = prani_vec_extend(samples, block);   # samples.extend_from_slice(&block)
-        if (prani_is_err(ext_rc) == 1) { return ext_rc; }
-        rendered = rendered + block_len;
-    }
-
-    # ---- post-processing effect chain (order matters) -----------------------
-    var total = vec_len(samples);
-    # 2.3.2 (ADR-0014): the layers' white noise at its 44.1 kHz power density.
-    var noise_q = crtract_noise_scale(sample_rate);
-
-    # 1. subharmonics + deterministic chaos (Lion / Dragon / Crocodilian).
-    if (crvoice_species_has_subharmonics(species) == 1) {
-        var sub_f0 = pr_mul(f0, PR_V_0_5);
-        var chaos_rng = prani_rng_new(species_params_resonance_seed(params) + 0xCA05);
-        if (prani_is_err(chaos_rng) == 1) { return chaos_rng; }   # PRANI_ERR_ALLOC (2.2.0)
-        var i = 0;
-        while (i < total) {
-            var t_norm = pr_div(pr_from(i), pr_from(num_samples_max));
-            var sub_sin = crvoice_tone(sub_f0, i, sample_rate);
-            # subharmonic envelope: peaks 0.3-0.7 of the call
-            var sub_env = PR_ONE;
-            if (pr_lt(t_norm, PR_V_0_15)) {
-                sub_env = pr_div(t_norm, PR_V_0_15);
-            } elif (pr_gt(t_norm, PR_V_0_8)) {
-                sub_env = pr_div(pr_sub(PR_ONE, t_norm), PR_V_0_2);
-            }
-            var sub_amp = pr_mul(PR_V_0_4, sub_env);
-            var s = pr_add(vec_get(samples, i), pr_mul(sub_sin, sub_amp));
-            # deterministic chaos during peak (sub_env > 0.6)
-            if (pr_gt(sub_env, PR_V_0_6)) {
-                var chaos_intensity = pr_div(pr_sub(sub_env, PR_V_0_6), PR_V_0_4);
-                var chaos_draw = pr_mul(prani_rng_next_f32(chaos_rng), noise_q);   # ADR-0014
-                var chaos_noise = pr_mul(pr_mul(chaos_draw, PR_V_0_15), chaos_intensity);
-                s = pr_add(s, chaos_noise);
-            }
-            vec_set(samples, i, s);
-            i = i + 1;
-        }
-    }
-
-    # 2. dragon fire-breath: broadband turbulent noise mixed in.
-    if (species == PRANI_SP_DRAGON) {
-        var fire_rng = prani_rng_new(species_params_resonance_seed(params) + 0xF12E);
-        if (prani_is_err(fire_rng) == 1) { return fire_rng; }   # PRANI_ERR_ALLOC (2.2.0)
-        var fire_amp = pr_mul(SpeciesParams_breathiness(params), PR_V_0_4);
-        var i2 = 0;
-        while (i2 < total) {
-            var tf2 = pr_div(pr_from(i2), pr_from(num_samples_max));
-            var fire_env = PR_ONE;
-            if (pr_lt(tf2, PR_V_0_2)) {
-                fire_env = pr_div(tf2, PR_V_0_2);
-            } elif (pr_gt(tf2, PR_V_0_8)) {
-                fire_env = pr_div(pr_sub(PR_ONE, tf2), PR_V_0_2);
-            }
-            var noise = pr_mul(prani_rng_next_f32(fire_rng), noise_q);   # ADR-0014
-            vec_set(samples, i2,
-              pr_add(vec_get(samples, i2), pr_mul(pr_mul(noise, fire_amp), fire_env)));
-            i2 = i2 + 1;
-        }
-    }
-
-    # 3. biphonation for canids (Wolf/Dog Howl/Whine): second independent pitch.
-    if (crvoice_species_is_canid(species) == 1) {
-        if (crvoice_voc_is_howl_or_whine(voc) == 1) {
-            var bipho_f0 = pr_mul(f0, PR_V_1_78);   # ~minor seventh
-            var bipho_amp = PR_V_0_15;
-            var i3 = 0;
-            while (i3 < total) {
-                var bipho_sin = crvoice_tone(bipho_f0, i3, sample_rate);
-                var t_norm3 = pr_div(pr_from(i3), pr_from(num_samples_max));
-                # biphonation appears in the middle: t_norm in [0.3, 0.8]
-                var bipho_env = 0;
-                if (pr_ge(t_norm3, PR_V_0_3)) {
-                    if (pr_le(t_norm3, PR_V_0_8)) {
-                        var mid = pr_div(pr_sub(t_norm3, PR_V_0_3), PR_V_0_5);
-                        if (pr_lt(mid, PR_V_0_3)) {
-                            bipho_env = pr_div(mid, PR_V_0_3);
-                        } elif (pr_gt(mid, PR_V_0_7)) {
-                            bipho_env = pr_div(pr_sub(PR_ONE, mid), PR_V_0_3);
-                        } else {
-                            bipho_env = PR_ONE;
-                        }
-                    }
-                }
-                vec_set(samples, i3, pr_add(vec_get(samples, i3), pr_mul(pr_mul(bipho_sin, bipho_amp), bipho_env)));
-                i3 = i3 + 1;
-            }
-        }
-    }
-
-    # 2.0.5: steps 4-8 became fallible. Their returns used to be DISCARDED, so a
-    # rejected argument left the buffer silently un-post-processed and returned it
-    # as a success -- the "silently wrong audio" this milestone exists to remove.
-    # Their arguments are derived from already-validated voice params, so none can
-    # fail today; propagate anyway rather than depending on a proof that lives
-    # somewhere else (ADR-0001's lesson).
-    # 4. nasal anti-formant (spectral notch) during nasal phases (>= 0 sentinel).
-    var nasal_phase = crvoice_nasal_phase_fraction(voc, species);
-    if (pr_ge(nasal_phase, 0)) {
-        var e_nasal = crvoice_apply_nasal_antiformant(samples, sample_rate, nasal_phase);
-        if (prani_is_err(e_nasal) == 1) { return e_nasal; }
-    }
-
-    # 5. vocalization-specific AM patterns (bird trills).
-    var e_am = crvoice_apply_am_pattern(samples, voc, sample_rate);
-    if (prani_is_err(e_am) == 1) { return e_am; }
-
-    # 6. spectral tilt: species base + vocalization + vocal effort.
-    var vocalization_tilt = crvoice_vocalization_spectral_offset(voc);
-    var total_tilt = pr_add(pr_add(SpeciesParams_spectral_tilt(params), vocalization_tilt), effort_tilt_offset);
-    var e_tilt = crtract_apply_spectral_tilt(samples, total_tilt, sample_rate);
-    if (prani_is_err(e_tilt) == 1) { return e_tilt; }
-
-    # 7. amplitude scaling from intent x vocal effort.
-    var amp = pr_mul(IntentModifiers_amplitude_scale(modifiers), effort_amp);
-    prani_vec_scale(samples, amp);
-
-    # 8. amplitude envelope based on vocalization shape.
-    var e_env = crvoice_apply_vocalization_envelope(samples, voc, sample_rate);
-    if (prani_is_err(e_env) == 1) { return e_env; }
-
-    return samples;
+    var stream = stream_plan(self, voc, is_purr, modifiers, sample_rate, num_samples);
+    if (prani_is_err(stream) == 1) { return stream; }
+    return stream_drain(stream);
 }
 
 # ---- small predicate helpers (matches! arms) --------------------------------

@@ -36,6 +36,9 @@ Decisions about prani — what we chose, the context, and the consequences we ac
 | [0013](0013-a-formant-past-nyquist-is-placed-in-band.md) | A formant past Nyquist is placed in band, not lost | Accepted |
 | [0014](0014-a-render-does-not-depend-on-the-sample-rate.md) | A render's level does not depend on the sample rate | Accepted; bandwidth rule superseded by 0015 |
 | [0015](0015-a-formant-renders-the-width-it-is-specified.md) | A formant renders the width it is specified | Accepted |
+| [0016](0016-a-voice-goes-on-from-block-to-block.md) | A voice goes on from block to block | Accepted |
+| [0017](0017-all-voices-at-one-level.md) | All voices are at one level, before anything is added to them | Accepted |
+| [0018](0018-a-stream-is-the-whole-call.md) | A stream is the whole call, and a call is its stream | Accepted |
 
 0001–0003 come out of the 2.0.3 P(-1) sweep
 ([`docs/audit/2026-08-30-audit.md`](../audit/2026-08-30-audit.md)). Each records a
@@ -99,3 +102,9 @@ formula its port carried from its own Rust, so a wolf's 100 Hz F1 rendered 6 Hz 
 44.1 kHz. prani now hands svara the bandwidth at which it renders the width specified,
 at every rate, re-solves ADR-0007's gain for the wider resonances, and supersedes
 ADR-0014's bandwidth rule.
+
+0016 to 0018 are 2.4.1, and come out of the first time that prani's animals were heard, in
+kiran. 0016 finishes what 0009 began: the source, what rings in the mouth and a bird's two
+tones go on from block to block, where each began anew every 20 ms. 0017 brings each voice
+to one level, so that what a call adds to it goes with it and does not drown it. 0018 makes
+the stream the one loop there is, so a stream is the whole call to the last bit.

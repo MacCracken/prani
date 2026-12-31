@@ -45,7 +45,8 @@ modules = [
     "src/tract.cyr",
     # L3 — voice orchestration
     "src/voice.cyr",
-    # L4 — composites
+    # L4 — composites. stream has the loop that voice's crvoice_vocalize drains, a
+    # forward function reference, as sequence's to voice (ADR-0018)
     "src/preset.cyr",
     "src/stream.cyr",
     # L5 — FFI surface

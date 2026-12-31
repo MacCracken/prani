@@ -5,7 +5,18 @@
 
 ## Version
 
-**2.4.0** — cyrius 6.7.24. Both float formats now compile the same source: cyrius 6.7.23
+**2.4.1** — three repairs to how prani sounds, from the first time its animals were heard,
+in kiran. A voice goes on from block to block, where its source, what rang in its mouth and
+a bird's two tones began anew every 20 ms
+([ADR-0016](../adr/0016-a-voice-goes-on-from-block-to-block.md)). All voices are at one
+level before anything is added to them: the calls that the species are known for lie within
+5.3 dB, from 47 ([ADR-0017](../adr/0017-all-voices-at-one-level.md)). A stream is the whole
+call, to the last bit, since there is one loop for both
+([ADR-0018](../adr/0018-a-stream-is-the-whole-call.md)). Every call's samples changed.
+**2940 assertions / 23 suites, in each format.** Consumers need **cyrius 6.7.23
+or later**, in either format. Audit exit 0, and both builds are warning-free.
+
+On top of **2.4.0** — cyrius 6.7.24. Both float formats now compile the same source: cyrius 6.7.23
 made an `#inline` body free, so the generated f64 build is gone
 ([ADR-0010](../adr/0010-two-float-formats.md)). A render takes the room it needs once,
 which cyrius 6.7.21 made possible: a 1 s howl retains 363,144 B, from 1,095,760. A tract
@@ -16,8 +27,6 @@ more: text that is not UTF-8 (a preset's name included), raw control bytes, and 
 derived ones a cut document or a repeated key. The derived ones also read some values
 differently with no error: a number in quotes was that number in the pairs form, and is 0
 ([input-ranges.md](../architecture/input-ranges.md#a-json-document-240)).
-**2864 assertions / 22 suites, in each format.** Consumers need **cyrius 6.7.23
-or later**, in either format. Audit exit 0, and both builds are warning-free.
 
 On top of **2.3.3** — the specified formant widths
 ([ADR-0015](../adr/0015-a-formant-renders-the-width-it-is-specified.md)). svara renders
@@ -113,7 +122,7 @@ Consumed as Cyrius distlib bundles (git+tag in `cyrius.cyml`):
 
 This is the matched set for cyrius 6.7.24, and it moves together. svara 3.15.0, naad
 2.3.6, hisab 3.6.0 and goonj 2.4.0 each pin 6.7.24 exactly, svara pins the other
-three at these tags, and naad and goonj both pin hisab 3.6.0. As of 2.4.0 each is
+three at these tags, and naad and goonj both pin hisab 3.6.0. As of 2.4.0 each was
 also its project's newest tag. hisab 3.6.0 sets the consumers' floor: it declares
 functions that return `f32`, which cyrius takes since 6.7.23.
 
@@ -139,8 +148,8 @@ oracle at `2.0.3`.
 
 ## Tests
 
-`cyrius audit` is green end to end as of 2.4.0: fmt · lint · docs · tests · bench,
-**exit 0**. 22 suites / **2864 assertions, in each format** (770 at 2.0.3;
+`cyrius audit` is green end to end as of 2.4.1: fmt · lint · docs · tests · bench,
+**exit 0**. 23 suites / **2940 assertions, in each format** (770 at 2.0.3;
 2.0.4 added 430 closing the parity shortfalls — see
 [`rust-test-parity.md`](rust-test-parity.md)), plus the decoders' fuzz harness,
 `tests/prani.fcyr` (2.2.1). Measured with `for t in tests/*.tcyr; do cyrius test $t;
@@ -158,7 +167,7 @@ build). `tests/realt.cyr` holds the shared helpers: `assert_real` is exact in th
 build and within a measured ulp budget in the f32 build; since 2.3.2 a NaN, or an
 f32-build word with high bits set, fails it in both.
 
-`tests/hardening.tcyr` (added 2.0.3 at 53 assertions, **336** at 2.4.0) is the
+`tests/hardening.tcyr` (added 2.0.3 at 53 assertions, **350** at 2.4.1) is the
 P(-1) sweeps' regression suite — one group per repaired finding, each written so it FAILS on
 the tree before it (the memory-safety groups crash the process there). Every group
 carries controls so it cannot pass vacuously. It also holds the two allocation
@@ -178,6 +187,10 @@ f64 build**. At the f32 build's tolerance not all do: the file says so for the
 fire-breath mutant (audit C6, 2.3.2). Re-record a level only with the
 change that moves it, and name it in that release's notes.
 
+`tests/calls.tcyr` (2.4.1, 22 assertions) asks of whole calls what a listener would notice:
+no block over and over, no click where two blocks meet, one level for all voices, nothing
+past full scale. Of 2.4.0's calls it fails 18.
+
 One `tests/<module>.tcyr` per module, cross-checked against the Rust oracle
 serde roundtrip tests INCLUDED (serde restored in 2.0.1 via `#derive(Serialize)`
 +bayan, f64 fields as lossless i64 bit patterns); Display-string tests dropped.
@@ -194,7 +207,7 @@ an all-zero buffer satisfied every synthesis assertion in the project.
 ## In flight
 
 Nothing. The port is complete, on the cyrius 6.7.24 matched dep set, audited
-(2.0.3), re-verified against the oracle's tests (2.0.4), and range-guarded (2.0.5), exercised by runnable examples (2.0.6), measured against the oracle (2.0.7), no longer carrying it (2.0.8), with its two measured perf defects repaired (2.0.10), with a gate that would catch the next one (2.0.11), reporting a refused allocation (2.2.0), swept a second time (2.2.1), built in two float formats (2.3.0), its 2.3 work swept (2.3.2), its formants rendered the widths specified (2.3.3), and its renders held to one allocation each (2.4.0).
+(2.0.3), re-verified against the oracle's tests (2.0.4), and range-guarded (2.0.5), exercised by runnable examples (2.0.6), measured against the oracle (2.0.7), no longer carrying it (2.0.8), with its two measured perf defects repaired (2.0.10), with a gate that would catch the next one (2.0.11), reporting a refused allocation (2.2.0), swept a second time (2.2.1), built in two float formats (2.3.0), its 2.3 work swept (2.3.2), its formants rendered the widths specified (2.3.3), its renders held to one allocation each (2.4.0), and its calls repaired as they are heard (2.4.1).
 
 **Open work lives in [`roadmap.md`](roadmap.md)**, not here. It is open work
 only, and **2.0.x was one arc with one destination: retiring `rust-old/`** — it

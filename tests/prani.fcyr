@@ -38,6 +38,7 @@ include "src/species.cyr"
 include "src/bridge.cyr"
 include "src/tract.cyr"
 include "src/voice.cyr"
+include "src/stream.cyr"
 include "src/preset.cyr"
 
 var FZ_ROUNDS = 1500;

@@ -29,9 +29,10 @@ prani/ src/
       species.cyr      — PRANI_SP_* (13), PRANI_APP_* (5), SpeciesParams, resonance_seed
       bridge.cyr       — pure science→param conversions (mass, temp, threat, SPL, wind)
   L2  tract.cyr        — CreatureTract (wraps svara VocalTract/Glottal/Formant + naad biquad)
-  L3  voice.cyr        — CreatureVoice, pitch/formant contours, envelopes, post-processing
+  L3  voice.cyr        — CreatureVoice, pitch/formant contours, a call's layers, notch, envelope
   L4  preset.cyr       — VoicePreset, 11 built-in presets
-      stream.cyr       — SynthStream pull-based block synthesis (real-time callbacks)
+      stream.cyr       — SynthStream: the one loop that makes a call, block by block, for a
+                         host's callback or, drained, for crvoice_vocalize (ADR-0018)
   L5  ffi.cyr          — prani_ffi_* C buffer-callback API (handles=pointers, buffers=vecs)
 ```
 
@@ -43,13 +44,13 @@ species_params(species) -> SpeciesParams
 crvoice_new(species)
     |-- stores SpeciesParams + individual offsets (f0, size, breathiness, effort)
     |
-crvoice_vocalize(voc, sample_rate, duration)   # or crvoice_vocalize_with_intent
-    |
+crvoice_vocalize(voc, sample_rate, duration)   # or crvoice_vocalize_with_intent, or
+    |                                          # stream_new + stream_fill_buffer
     |-- validates species supports vocalization (else PRANI_ERR_INVALID_VOCALIZATION)
     |-- applies intent modifiers (pitch, amplitude, duration, urgency)
-    |-- [Cat Purr special path: 25-30 Hz laryngeal cycling -> tract]
-    |-- crtract_new(SpeciesParams, sr)
-    |-- per-block (20ms) synthesis loop:
+    |-- stream_plan: crtract_new(SpeciesParams, sr), contours, storage, and the voice's
+    |     level, measured on the call in miniature (4/30 s, ADR-0017)
+    |-- stream_render_block, 5 ms at a time (ADR-0016), all state carried between blocks:
     |     |-- pitch contour (vocalization-specific f0 envelope)
     |     |-- formant transitions (cat meow mouth shape, wolf howl)
     |     |-- selects synthesis path by VocalApparatus:
@@ -58,17 +59,17 @@ crvoice_vocalize(voc, sample_rate, duration)   # or crvoice_vocalize_with_intent
     |     |     |-- NoiseOnly:    PRNG noise -> naad bandpass (svara FormantFilter fallback dropped)
     |     |     |-- Stridulatory: pulse-train chirps (cricket) or continuous AM
     |     |     |-- Vibratile:    wing-beat AM modulation (bee)
-    |-- post-tract processing:
+    |     |     |-- [Cat Purr:    25-30 Hz laryngeal cycling -> tract; none of the layers]
+    |     |-- the voice brought to its level (RMS 0.3)
     |     |-- time-varying subharmonics + deterministic chaos (Lion, Dragon, Croc)
     |     |-- fire-breath noise (Dragon); biphonation (Wolf/Dog howls/whines)
-    |     |-- nasal anti-formant (Cat/Wolf onset); AM (bird trills)
-    |     |-- spectral tilt (species + vocalization + effort); amplitude; envelope
+    |     |-- nasal anti-formant (Cat/Wolf/Dog onset); AM (bird trills)
+    |     |-- spectral tilt (species + vocalization + effort); amplitude x 0.25; envelope
     v
 vec of output samples, reals (f64, or f32 under PRANI_F32; or a negative PRANI_ERR_*)
     |
     |-- optional: spatial_apply_distance_attenuation / spatial_apply_doppler_shift
     |-- optional: sequence_call_bout_synthesize / _call_phrase_synthesize / _synthesize_chorus
-    |-- optional: SynthStream (stream_new / stream_fill_buffer) for pull-based blocks
 ```
 
 ## Consumers
