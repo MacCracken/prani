@@ -174,9 +174,15 @@ struct CallElement {
 # species cannot produce it -- an unknown code is reported, not fabricated.
 #must_use
 fn sequence_call_element_new(vocalization, duration, gap) {
+    return sequence_call_element_new_a(prani_allocator(), vocalization, duration, gap);
+}
+
+# sequence_call_element_new_a -- the same, from the Allocator `al` (ADR-0019).
+#must_use
+fn sequence_call_element_new_a(al, vocalization, duration, gap) {
     if (prani_seq_seconds_ok(duration) == 0) { return PRANI_ERR_INVALID_VOCALIZATION; }
     if (prani_seq_seconds_ok(gap) == 0) { return PRANI_ERR_INVALID_VOCALIZATION; }
-    var e = prani_alloc(sizeof(CallElement));
+    var e = prani_alloc_a(al, sizeof(CallElement));
     if (e < 0) { return e; }   # PRANI_ERR_ALLOC (2.2.0)
     CallElement_set_vocalization(e, vocalization);
     CallElement_set_duration(e, duration);
@@ -279,10 +285,16 @@ struct CallBout {
 # SUCCESS rather than saying so.
 #must_use
 fn sequence_call_bout_new(vocalization, count, call_duration, interval, intent) {
+    return sequence_call_bout_new_a(prani_allocator(), vocalization, count, call_duration, interval, intent);
+}
+
+# sequence_call_bout_new_a -- the same, from the Allocator `al` (ADR-0019).
+#must_use
+fn sequence_call_bout_new_a(al, vocalization, count, call_duration, interval, intent) {
     if (prani_seq_count_ok(count) == 0) { return PRANI_ERR_INVALID_VOCALIZATION; }
     if (prani_seq_seconds_ok(call_duration) == 0) { return PRANI_ERR_INVALID_VOCALIZATION; }
     if (prani_seq_seconds_ok(interval) == 0) { return PRANI_ERR_INVALID_VOCALIZATION; }
-    var b = prani_alloc(sizeof(CallBout));
+    var b = prani_alloc_a(al, sizeof(CallBout));
     if (b < 0) { return b; }   # PRANI_ERR_ALLOC (2.2.0)
     CallBout_set_vocalization(b, vocalization);
     CallBout_set_count(b, count);
@@ -324,7 +336,7 @@ fn sequence_call_bout_synthesize(self, voice, sample_rate) {
     if (prani_seq_samples_ok(want) == 0) { return PRANI_ERR_INVALID_VOCALIZATION; }
 
     var gap_samples = pr_to(pr_mul(interval, sample_rate));
-    var output = prani_vec_with_capacity(0);   # the first call says how much room
+    var output = prani_vec_with_capacity_a(CreatureVoice_al(voice), 0);   # the first call says how much room
     if (output < 0) { return output; }   # PRANI_ERR_ALLOC (2.2.0)
     var i = 0;
     while (i < count) {
@@ -333,16 +345,17 @@ fn sequence_call_bout_synthesize(self, voice, sample_rate) {
         if (prani_is_err(call) == 1) { return call; }
         # 2.4.0: every call of a bout is as long as the first, so one grow holds it all.
         if (i == 0) {
-            var room = prani_vec_reserve(output, count * vec_len(call) + gaps * gap_samples);
+            var room = prani_vec_reserve_a(CreatureVoice_al(voice), output,
+              count * vec_len(call) + gaps * gap_samples);
             if (room < 0) { return room; }   # PRANI_ERR_ALLOC (2.2.0)
         }
-        var ext_rc = prani_vec_extend(output, call);
+        var ext_rc = prani_vec_extend_a(CreatureVoice_al(voice), output, call);
         if (prani_is_err(ext_rc) == 1) { return ext_rc; }
         if (i < (count - 1)) {
             # Unreachable after the guards above (interval >= 0 and sample_rate
             # > 0 make gap_samples >= 0); checked anyway so a future path into
             # this loop reports instead of silently appending nothing.
-            var gap_rc = prani_vec_push_zeros(output, gap_samples);
+            var gap_rc = prani_vec_push_zeros_a(CreatureVoice_al(voice), output, gap_samples);
             if (prani_is_err(gap_rc) == 1) { return gap_rc; }
         }
         i = i + 1;
@@ -371,8 +384,14 @@ struct CallPhrase { elements; intent; }
 # where the document came from outside prani.
 #must_use
 fn sequence_call_phrase_new(elements, intent) {
+    return sequence_call_phrase_new_a(prani_allocator(), elements, intent);
+}
+
+# sequence_call_phrase_new_a -- the same, from the Allocator `al` (ADR-0019).
+#must_use
+fn sequence_call_phrase_new_a(al, elements, intent) {
     if (elements <= 0) { return prani_handle_code(elements, PRANI_ERR_INVALID_VOCALIZATION); }   # ADR-0008
-    var p = prani_alloc(sizeof(CallPhrase));
+    var p = prani_alloc_a(al, sizeof(CallPhrase));
     if (p < 0) { return p; }   # PRANI_ERR_ALLOC (2.2.0)
     CallPhrase_set_elements(p, elements);
     CallPhrase_set_intent(p, intent);
@@ -487,7 +506,7 @@ fn sequence_call_phrase_synthesize(self, voice, sample_rate) {
     }
     if (prani_seq_samples_ok(pr_mul(want, sample_rate)) == 0) { return PRANI_ERR_INVALID_VOCALIZATION; }
 
-    var output = prani_vec_new();
+    var output = prani_vec_new_a(CreatureVoice_al(voice));
     if (output < 0) { return output; }   # PRANI_ERR_ALLOC (2.2.0)
     var i = 0;
     while (i < n) {
@@ -495,11 +514,12 @@ fn sequence_call_phrase_synthesize(self, voice, sample_rate) {
         var call = crvoice_vocalize_with_intent(voice, CallElement_vocalization(element),
           CallPhrase_intent(self), sample_rate, CallElement_duration(element));
         if (prani_is_err(call) == 1) { return call; }
-        var ext_rc = prani_vec_extend(output, call);
+        var ext_rc = prani_vec_extend_a(CreatureVoice_al(voice), output, call);
         if (prani_is_err(ext_rc) == 1) { return ext_rc; }
         # Unreachable after the pre-pass (gap >= 0, sample_rate > 0); checked so
         # a future path in reports rather than appending nothing in silence.
-        var gap_rc = prani_vec_push_zeros(output, pr_to(pr_mul(CallElement_gap(element), sample_rate)));
+        var gap_rc = prani_vec_push_zeros_a(CreatureVoice_al(voice), output,
+          pr_to(pr_mul(CallElement_gap(element), sample_rate)));
         if (prani_is_err(gap_rc) == 1) { return gap_rc; }
         i = i + 1;
     }
@@ -517,6 +537,10 @@ fn sequence_synthesize_chorus(voices, vocalization, intent, sample_rate, duratio
     # The empty-voices short circuit stays FIRST: the oracle returns Ok(vec![])
     # before it reads any number, and no number is used on that path.
     if (voice_count == 0) { return prani_vec_new(); }   # or PRANI_ERR_ALLOC (2.2.0)
+    # 2.4.2 (ADR-0019): the mix comes from where the first voice does. Each voice's own
+    # call comes from its own. A voice that is an error is reported below, by its render.
+    var al = prani_allocator();
+    if (vec_get(voices, 0) > 0) { al = CreatureVoice_al(vec_get(voices, 0)); }
 
     # 2.0.5 / audit F10. Every guard here runs BEFORE the mix is allocated. A REFUSED
     # allocation is reported, since 2.2.0, as PRANI_ERR_ALLOC.
@@ -534,7 +558,7 @@ fn sequence_synthesize_chorus(voices, vocalization, intent, sample_rate, duratio
     # duration_scale (vocalize applies it), so the mix is sized from that. It used
     # to be sized from the bare duration: a MATING chorus (x2) cut every call in
     # half, an ALARM one (x0.7) ended in 30% silence. The oracle had the same.
-    var scale_mods = prani_intent_modifiers(intent);
+    var scale_mods = prani_intent_modifiers_a(al, intent);
     if (prani_is_err(scale_mods) == 1) { return scale_mods; }
     var call_seconds = pr_mul(duration, IntentModifiers_duration_scale(scale_mods));
     var span = pr_add(call_seconds, pr_mul(pr_from(2), timing_spread));
@@ -548,12 +572,12 @@ fn sequence_synthesize_chorus(voices, vocalization, intent, sample_rate, duratio
     var total_len = base_samples + max_offset_samples * 2;
 
     # mix = vec of total_len zeros
-    var mix = prani_vec_with_capacity(total_len);
+    var mix = prani_vec_with_capacity_a(al, total_len);
     if (mix < 0) { return mix; }   # PRANI_ERR_ALLOC (2.2.0)
-    var mix_rc = prani_vec_push_zeros(mix, total_len);
+    var mix_rc = prani_vec_push_zeros_a(al, mix, total_len);
     if (prani_is_err(mix_rc) == 1) { return mix_rc; }
 
-    var rng = prani_rng_new(voice_count * PRANI_CHORUS_PRIME);
+    var rng = prani_rng_new_a(al, voice_count * PRANI_CHORUS_PRIME);
     if (prani_is_err(rng) == 1) { return rng; }   # PRANI_ERR_ALLOC (2.2.0)
 
     # modulo divisor: max(max_offset_samples, 1) * 2

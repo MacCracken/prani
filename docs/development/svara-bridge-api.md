@@ -25,6 +25,15 @@ Detect failure with `svara_is_err(result)` or `result < 0`. prani maps any svara
 failure to its own code via `prani_from_svara(result)` (→ `PRANI_ERR_SVARA`) or,
 where the Rust used `PraniError::SynthesisFailed`, to `PRANI_ERR_SYNTHESIS_FAILED`.
 
+> **Since 2.4.2 prani calls neither `svara_glottal_new` nor `svara_tract_new`**, the first row of
+> each table below. It makes the storage of both itself, from the Allocator it was given
+> (`_prani_svara_glottal_new_a`, `_prani_svara_tract_new_a` in `src/tract.cyr`), and has
+> `svara_glottal_restart` and `svara_tract_restart` put the values of a new one in
+> ([ADR-0019](../adr/0019-constructors-take-an-allocator.md)). They accept and refuse the same
+> arguments. So prani depends on the fields of `SvGlottalSource`, `SvVocalTract`, `SvFormantFilter`,
+> `SvFormantBank`, `SvDcBlocker`, `SvSmoothedParam` and `SvRng` that hold a pointer, and
+> `tests/allocator.tcyr` fails if svara adds one.
+
 ## GlottalSource  (svara::glottal::GlottalSource)
 
 | Rust | Cyrius |

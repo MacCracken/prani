@@ -66,7 +66,9 @@ fn prani_err_name(code) {
 
 # ================================================================
 # Allocation (2.2.0, ADR-0008). EVERY allocation prani makes goes through the
-# five helpers below, and each reports a refusal as PRANI_ERR_ALLOC. Before
+# five helpers below, and each reports a refusal as PRANI_ERR_ALLOC. Since 2.4.2
+# (ADR-0019) each has a form `..._a(al, ...)` that takes the memory from the Allocator
+# `al`, and the one without `_a` calls it with prani_allocator(). Before
 # 2.2.0 a refused `alloc` returned 0 and prani stored through it (a fault at the
 # null page), a refused `vec_new` returned 0 and prani used it as a vec, and a
 # refused `vec_push` grow exited the process ("vec: alloc failed"). No host can
@@ -78,9 +80,10 @@ fn prani_err_name(code) {
 # stdlib's default allocator serves -- the same global bump arena, through
 # `alloc` -- so nothing about where memory comes from changes. What it buys is a
 # seam: tests/allocrefused.tcyr redefines prani_alloc_raw to refuse chosen
-# requests, and so refuses prani's allocations and nobody else's. svara's own
-# allocations do not pass through it, and stop where svara's ADR-0009 says (at
-# the null page) when refused; the ones svara reports, prani passes on.
+# requests, and so refuses prani's allocations and nobody else's. Since 2.4.2 those are
+# all there are: prani builds svara's tract and source and naad's filter itself
+# (tract.cyr), where svara's constructors went past this seam and stopped at the null
+# page when they were refused (svara's ADR-0009).
 # ================================================================
 var _prani_alloc_vt: i64[5];
 var _prani_alloc_ready = 0;
@@ -138,12 +141,28 @@ fn prani_alloc(size) {
     return p;
 }
 
+# prani_alloc_a(al, size) -- the same, from the Allocator `al` (ADR-0019). prani's own is
+# asked directly here too, so a constructor costs what it did.
+#must_use
+fn prani_alloc_a(al, size) {
+    if (al == &_prani_alloc_vt) { return prani_alloc(size); }
+    var p = alloc_via(al, size);
+    if (p == 0) { return PRANI_ERR_ALLOC; }
+    return p;
+}
+
 # prani_vec_new() -- an empty vec (capacity 16) from prani's allocator, or
 # PRANI_ERR_ALLOC. stdlib vec_new would return 0 and leave the check to a caller
 # who could not tell it from a handle.
 #must_use
 fn prani_vec_new() {
-    var v = vec_new_a(prani_allocator());
+    return prani_vec_new_a(prani_allocator());
+}
+
+# prani_vec_new_a(al) -- the same, from the Allocator `al`.
+#must_use
+fn prani_vec_new_a(al) {
+    var v = vec_new_a(al);
     if (v == 0) { return PRANI_ERR_ALLOC; }
     return v;
 }
@@ -156,8 +175,14 @@ fn prani_vec_new() {
 # vec can hold: the stdlib answers 0 for both.
 #must_use
 fn prani_vec_with_capacity(n) {
+    return prani_vec_with_capacity_a(prani_allocator(), n);
+}
+
+# prani_vec_with_capacity_a(al, n) -- the same, from the Allocator `al`.
+#must_use
+fn prani_vec_with_capacity_a(al, n) {
     if (prani_buffer_len_ok(n) == 0) { return PRANI_ERR_INVALID_VOCALIZATION; }
-    var v = vec_with_capacity_a(prani_allocator(), n);
+    var v = vec_with_capacity_a(al, n);
     if (v == 0) { return PRANI_ERR_ALLOC; }
     return v;
 }
@@ -170,6 +195,13 @@ fn prani_vec_with_capacity(n) {
 # negative `n` or a length past one vec's limit. `v` is unchanged on an error.
 #must_use
 fn prani_vec_reserve(v, n) {
+    return prani_vec_reserve_a(prani_allocator(), v, n);
+}
+
+# prani_vec_reserve_a(al, v, n) -- the same, growing v in the Allocator `al`: the one v
+# came from.
+#must_use
+fn prani_vec_reserve_a(al, v, n) {
     if (v <= 0) { return prani_handle_code(v, PRANI_ERR_INVALID_VOCALIZATION); }   # ADR-0008
     if (prani_buffer_len_ok(n) == 0) { return PRANI_ERR_INVALID_VOCALIZATION; }
     # Both terms are within VEC_CAP_MAX here, so this sum cannot wrap.
@@ -179,7 +211,7 @@ fn prani_vec_reserve(v, n) {
     var room = vec_cap(v) * 2;
     if (room > VEC_CAP_MAX) { room = VEC_CAP_MAX; }
     if (room < need) { room = need; }
-    if (vec_reserve_a(prani_allocator(), v, room - vec_len(v)) < 0) { return PRANI_ERR_ALLOC; }
+    if (vec_reserve_a(al, v, room - vec_len(v)) < 0) { return PRANI_ERR_ALLOC; }
     return PRANI_ERR_NONE;
 }
 
@@ -192,7 +224,13 @@ fn prani_vec_reserve(v, n) {
 # argument it is, before 2 GB of pushes.
 #must_use
 fn prani_vec_push(v, x) {
-    if (vec_push_a(prani_allocator(), v, x) < 0) { return PRANI_ERR_ALLOC; }
+    return prani_vec_push_a(prani_allocator(), v, x);
+}
+
+# prani_vec_push_a(al, v, x) -- the same, growing v in the Allocator `al`.
+#must_use
+fn prani_vec_push_a(al, v, x) {
+    if (vec_push_a(al, v, x) < 0) { return PRANI_ERR_ALLOC; }
     return PRANI_ERR_NONE;
 }
 

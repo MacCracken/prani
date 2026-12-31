@@ -197,6 +197,7 @@ var PR_ST_0_75  = 0x3fe8000000000000;   # 0.75
 #   fire_rng        : generator of a dragon's breath, or 0
 #   nasal_len       : samples of the call's nasal phase, 0 without one
 #   notch           : 32 bytes: the nasal notch's state
+#   al              : the Allocator it came from, for the blocks it returns (2.4.2, ADR-0019)
 # No serde: the Rust `SynthStream` did not derive Serialize (transient state).
 #
 # urgency, options, contour_pts and block exist so a fill allocates nothing of
@@ -212,7 +213,7 @@ struct SynthStream {
     spectral_tilt; is_cat_purr; urgency; options; contour_pts; block;
     last_error; block_size; block_len; block_pos; rendered_into; tilt_cell;
     level; purr_f0; mouth; coupled; blend; forms; widths; sub_f0; second_f0;
-    fire_amp; chaos_rng; fire_rng; nasal_len; notch;
+    fire_amp; chaos_rng; fire_rng; nasal_len; notch; al;
 }
 
 # THE VOICE'S LEVEL (2.4.1, ADR-0017). What a voice's own sounds are, in RMS, before
@@ -247,6 +248,13 @@ var PR_ST_OUT_GAIN  = 0x3fd0000000000000;   # 0.25
 # module header's INPUT RANGES table for every rejection and its code.
 #must_use
 fn stream_new(voice, voc, intent, sample_rate, duration) {
+    return stream_new_a(prani_allocator(), voice, voc, intent, sample_rate, duration);
+}
+
+# stream_new_a -- the same, from the Allocator `al`: all that the call needs, now, so that a
+# fill asks for nothing, and later the vecs of stream_next_block (ADR-0019).
+#must_use
+fn stream_new_a(al, voice, voc, intent, sample_rate, duration) {
     # A live voice handle is a heap pointer. 0 is null and a NEGATIVE argument is
     # an unchecked crvoice_from_json_str failure code (-3): both would be
     # dereferenced by crvoice_species below, which is F1's crash class.
@@ -270,7 +278,7 @@ fn stream_new(voice, voc, intent, sample_rate, duration) {
     # test_zero_duration_synthesis asserts an empty buffer, not an error).
     if (prani_is_non_negative(duration) == 0) { return PRANI_ERR_INVALID_VOCALIZATION; }
 
-    var modifiers = prani_intent_modifiers(intent);
+    var modifiers = prani_intent_modifiers_a(al, intent);
     if (prani_is_err(modifiers) == 1) { return modifiers; }   # PRANI_ERR_ALLOC (2.2.0)
     var effective_duration = pr_mul(duration, IntentModifiers_duration_scale(modifiers));
     # total_samples = (effective_duration * sample_rate) as usize -- ranged BEFORE
@@ -285,7 +293,7 @@ fn stream_new(voice, voc, intent, sample_rate, duration) {
     if (voc == PRANI_VOC_PURR) {
         if (species == PRANI_SP_CAT) { is_cat_purr = 1; }
     }
-    var self = stream_plan(voice, voc, is_cat_purr, modifiers, sample_rate, pr_to(raw_samples));
+    var self = stream_plan_a(al, voice, voc, is_cat_purr, modifiers, sample_rate, pr_to(raw_samples));
     if (prani_is_err(self) == 1) { return self; }
     SynthStream_set_intent(self, intent);
     return self;
@@ -299,6 +307,11 @@ fn stream_new(voice, voc, intent, sample_rate, duration) {
 # Returns a SynthStream ptr or a NEGATIVE PRANI_ERR_*. Its `intent` is IDLE: a render
 # reads the modifiers alone.
 fn stream_plan(voice, voc, is_cat_purr, modifiers, sample_rate, total_samples) {
+    return stream_plan_a(prani_allocator(), voice, voc, is_cat_purr, modifiers, sample_rate, total_samples);
+}
+
+# stream_plan_a -- the same, from the Allocator `al` (ADR-0019).
+fn stream_plan_a(al, voice, voc, is_cat_purr, modifiers, sample_rate, total_samples) {
     var species = crvoice_species(voice);
     var params = CreatureVoice_params(voice);
     var f0 = pr_mul(crvoice_effective_f0(voice), IntentModifiers_pitch_scale(modifiers));
@@ -328,14 +341,14 @@ fn stream_plan(voice, voc, is_cat_purr, modifiers, sample_rate, total_samples) {
     # and a sample rate svara rejects was reported only by a fill -- and not at all for
     # a stream short enough to have no samples. A clone, because the voice's own params
     # stay as they are (the Rust cloned too).
-    var tparams = crvoice_clone_params(params);
+    var tparams = crvoice_clone_params_a(al, params);
     if (prani_is_err(tparams) == 1) { return tparams; }
     if (is_cat_purr == 0) {
         var delta = pr_mul(pr_abs(pr_sub(effort, PR_ST_0_5)), PR_ST_0_3);
         SpeciesParams_set_breathiness(tparams,
           pr_clamp(pr_add(SpeciesParams_breathiness(tparams), delta), 0, PR_ONE));
     }
-    var tract = crtract_new(tparams, sample_rate);
+    var tract = crtract_new_a(al, tparams, sample_rate);
     if (prani_is_err(tract) == 1) { return tract; }
 
     # 2.3.2 (audit D1, ADR-0011): the layers add sources of their own, each an
@@ -366,14 +379,14 @@ fn stream_plan(voice, voc, is_cat_purr, modifiers, sample_rate, total_samples) {
         # the generators of the layers' noises: subharmonics (Lion / Dragon /
         # Crocodilian) with their chaos, and a dragon's breath
         if (crvoice_species_has_subharmonics(species) == 1) {
-            chaos_rng = prani_rng_new(species_params_resonance_seed(params) + 0xCA05);
+            chaos_rng = prani_rng_new_a(al, species_params_resonance_seed(params) + 0xCA05);
             if (prani_is_err(chaos_rng) == 1) { return chaos_rng; }   # PRANI_ERR_ALLOC (2.2.0)
         }
         if (species == PRANI_SP_DRAGON) {
-            fire_rng = prani_rng_new(species_params_resonance_seed(params) + 0xF12E);
+            fire_rng = prani_rng_new_a(al, species_params_resonance_seed(params) + 0xF12E);
             if (prani_is_err(fire_rng) == 1) { return fire_rng; }   # PRANI_ERR_ALLOC (2.2.0)
         }
-        mouth = crvoice_formant_transition_contour(voc, species);
+        mouth = crvoice_formant_transition_contour_a(al, voc, species);
         if (prani_is_err(mouth) == 1) { return mouth; }   # 0 is None; <0 is ALLOC
         if (SpeciesParams_apparatus(params) == PRANI_APP_SYRINGEAL) { coupled = 1; }
         var nasal_phase = crvoice_nasal_phase_fraction(voc, species);   # < 0 is None
@@ -382,29 +395,29 @@ fn stream_plan(voice, voc, is_cat_purr, modifiers, sample_rate, total_samples) {
 
     # 2.0.9, 2.2.0: storage rewritten by every block, allocated ONCE here. What it is
     # for is in the struct's comment.
-    var self = prani_alloc(sizeof(SynthStream));
+    var self = prani_alloc_a(al, sizeof(SynthStream));
     if (self < 0) { return self; }   # PRANI_ERR_ALLOC (2.2.0)
-    var options = crtract_options_default();
+    var options = crtract_options_default_a(al);
     if (prani_is_err(options) == 1) { return options; }
-    var contour_pts = prani_vec_new();
+    var contour_pts = prani_vec_new_a(al);
     if (contour_pts < 0) { return contour_pts; }
-    var cells = prani_alloc(40);
+    var cells = prani_alloc_a(al, 40);
     if (cells < 0) { return cells; }
     memset(cells, 0, 40);
     var blend = 0;
     var forms = 0;
     var widths = 0;
     if (mouth != 0) {
-        blend = prani_alloc(sizeof(FormantBlend));
+        blend = prani_alloc_a(al, sizeof(FormantBlend));
         if (blend < 0) { return blend; }
     }
     if ((mouth != 0) | (coupled == 1)) {
-        forms = prani_vec_with_capacity(3);
+        forms = prani_vec_with_capacity_a(al, 3);
         if (forms < 0) { return forms; }
-        if (prani_vec_push_zeros(forms, 3) < 0) { return PRANI_ERR_ALLOC; }
-        widths = prani_vec_with_capacity(3);
+        if (prani_vec_push_zeros_a(al, forms, 3) < 0) { return PRANI_ERR_ALLOC; }
+        widths = prani_vec_with_capacity_a(al, 3);
         if (widths < 0) { return widths; }
-        if (prani_vec_push_zeros(widths, 3) < 0) { return PRANI_ERR_ALLOC; }
+        if (prani_vec_push_zeros_a(al, widths, 3) < 0) { return PRANI_ERR_ALLOC; }
     }
     # 5 ms (ADR-0016). DIVERGENCE (ADR-0001): floored at 1. The oracle
     # (2.0.3:rust-old/src/voice.rs:227-231) computes `(sample_rate * 0.02) as usize`,
@@ -418,8 +431,9 @@ fn stream_plan(voice, voc, is_cat_purr, modifiers, sample_rate, total_samples) {
     # truncates it and pushes into capacity it already has, so the FIRST fill
     # allocates no more than every later one does: nothing, since 2.4.0. Through 2.2.0
     # it grew the block from empty inside the callback (about 16 KB at 44.1 kHz).
-    var block = prani_vec_with_capacity(block_size);
+    var block = prani_vec_with_capacity_a(al, block_size);
     if (block < 0) { return block; }   # PRANI_ERR_ALLOC (ADR-0008)
+    SynthStream_set_al(self, al);
     SynthStream_set_voice(self, voice);
     SynthStream_set_vocalization(self, voc);
     SynthStream_set_intent(self, PRANI_INTENT_IDLE);
@@ -760,7 +774,7 @@ fn stream_drain(self) {
     if (SynthStream_last_error(self) != PRANI_ERR_NONE) { return SynthStream_last_error(self); }
     var total = SynthStream_total_samples(self);
     var left = total - SynthStream_samples_rendered(self);
-    var samples = prani_vec_with_capacity(0);
+    var samples = prani_vec_with_capacity_a(SynthStream_al(self), 0);
     if (samples < 0) { return samples; }   # PRANI_ERR_ALLOC (2.2.0)
     var block = SynthStream_block(self);
     while (vec_len(samples) < left) {
@@ -773,12 +787,12 @@ fn stream_drain(self) {
             }
         }
         if (vec_len(samples) == 0) {
-            var room = prani_vec_reserve(samples, left);
+            var room = prani_vec_reserve_a(SynthStream_al(self), samples, left);
             if (room < 0) { return room; }   # PRANI_ERR_ALLOC (2.2.0)
         }
         var i = SynthStream_block_pos(self);
         while (i < SynthStream_block_len(self)) {
-            if (prani_vec_push(samples, vec_get(block, i)) < 0) { return PRANI_ERR_ALLOC; }
+            if (prani_vec_push_a(SynthStream_al(self), samples, vec_get(block, i)) < 0) { return PRANI_ERR_ALLOC; }
             i = i + 1;
         }
         SynthStream_set_block_pos(self, i);
@@ -812,10 +826,10 @@ fn stream_next_block(self, block_size) {
     if (total > rendered) { remaining = total - rendered; }
     var actual = block_size;
     if (remaining < actual) { actual = remaining; }
-    if (actual == 0) { return prani_vec_new(); }   # or PRANI_ERR_ALLOC (2.2.0)
-    var buf = prani_vec_with_capacity(actual);
+    if (actual == 0) { return prani_vec_new_a(SynthStream_al(self)); }   # or PRANI_ERR_ALLOC (2.2.0)
+    var buf = prani_vec_with_capacity_a(SynthStream_al(self), actual);
     if (buf < 0) { return buf; }   # or PRANI_ERR_ALLOC (2.2.0)
-    var rc = prani_vec_push_zeros(buf, actual);
+    var rc = prani_vec_push_zeros_a(SynthStream_al(self), buf, actual);
     if (prani_is_err(rc) == 1) { return rc; }
     # 2.2.0: a fill that writes nothing here, where `actual` samples remain, is a
     # fill that FAILED and retired the stream (ADR-0003), and this function has

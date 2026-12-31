@@ -164,7 +164,13 @@ struct IntentModifiers {
 # from an intent; this is the constructor it and the tests build with.
 #must_use
 fn prani_intent_modifiers_make(pitch_scale, amplitude_scale, duration_scale, urgency) {
-    var m = prani_alloc(sizeof(IntentModifiers));
+    return prani_intent_modifiers_make_a(prani_allocator(), pitch_scale, amplitude_scale, duration_scale, urgency);
+}
+
+# prani_intent_modifiers_make_a -- the same, from the Allocator `al` (ADR-0019).
+#must_use
+fn prani_intent_modifiers_make_a(al, pitch_scale, amplitude_scale, duration_scale, urgency) {
+    var m = prani_alloc_a(al, sizeof(IntentModifiers));
     if (m < 0) { return m; }   # PRANI_ERR_ALLOC (2.2.0)
     IntentModifiers_set_pitch_scale(m, pitch_scale);
     IntentModifiers_set_amplitude_scale(m, amplitude_scale);
@@ -179,26 +185,32 @@ fn prani_intent_modifiers_make(pitch_scale, amplitude_scale, duration_scale, urg
 # Rust enum is #[non_exhaustive]).
 #must_use
 fn prani_intent_modifiers(intent) {
+    return prani_intent_modifiers_a(prani_allocator(), intent);
+}
+
+# prani_intent_modifiers_a -- the same, from the Allocator `al` (ADR-0019).
+#must_use
+fn prani_intent_modifiers_a(al, intent) {
     if (intent == PRANI_INTENT_ALARM) {
-        return prani_intent_modifiers_make(PR_F_1_4, PR_F_1_5, PR_F_0_7, PR_F_0_9);
+        return prani_intent_modifiers_make_a(al, PR_F_1_4, PR_F_1_5, PR_F_0_7, PR_F_0_9);
     }
     if (intent == PRANI_INTENT_TERRITORIAL) {
-        return prani_intent_modifiers_make(PR_F_0_9, PR_F_1_3, PR_F_1_5, PR_F_0_5);
+        return prani_intent_modifiers_make_a(al, PR_F_0_9, PR_F_1_3, PR_F_1_5, PR_F_0_5);
     }
     if (intent == PRANI_INTENT_MATING) {
-        return prani_intent_modifiers_make(PR_F_1_1, PR_F_1_0, PR_F_2_0, PR_F_0_2);
+        return prani_intent_modifiers_make_a(al, PR_F_1_1, PR_F_1_0, PR_F_2_0, PR_F_0_2);
     }
     if (intent == PRANI_INTENT_DISTRESS) {
-        return prani_intent_modifiers_make(PR_F_1_5, PR_F_1_4, PR_F_0_8, PR_F_1_0);
+        return prani_intent_modifiers_make_a(al, PR_F_1_5, PR_F_1_4, PR_F_0_8, PR_F_1_0);
     }
     if (intent == PRANI_INTENT_IDLE) {
-        return prani_intent_modifiers_make(PR_F_1_0, PR_F_0_5, PR_F_1_0, PR_F_0_0);
+        return prani_intent_modifiers_make_a(al, PR_F_1_0, PR_F_0_5, PR_F_1_0, PR_F_0_0);
     }
     if (intent == PRANI_INTENT_THREAT) {
-        return prani_intent_modifiers_make(PR_F_0_7, PR_F_1_4, PR_F_1_2, PR_F_0_7);
+        return prani_intent_modifiers_make_a(al, PR_F_0_7, PR_F_1_4, PR_F_1_2, PR_F_0_7);
     }
     if (intent == PRANI_INTENT_SOCIAL) {
-        return prani_intent_modifiers_make(PR_F_1_0, PR_F_0_8, PR_F_1_0, PR_F_0_3);
+        return prani_intent_modifiers_make_a(al, PR_F_1_0, PR_F_0_8, PR_F_1_0, PR_F_0_3);
     }
-    return prani_intent_modifiers_make(PR_F_1_0, PR_F_1_0, PR_F_1_0, PR_F_0_0);
+    return prani_intent_modifiers_make_a(al, PR_F_1_0, PR_F_1_0, PR_F_1_0, PR_F_0_0);
 }

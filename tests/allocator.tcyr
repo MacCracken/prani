@@ -1,0 +1,646 @@
+# allocator.tcyr -- the ..._a forms: all memory from the Allocator a caller hands in
+# (2.4.2, ADR-0019).
+#
+# kiran makes a voice and a stream for each call of an animal, and gives their memory
+# back when the call is over. Every form with `_a` has to take all it needs from its
+# Allocator, then and later, sound as the form without `_a` does, and answer
+# PRANI_ERR_ALLOC when there is nothing left. alloc_used() counts what the global heap
+# gave out: it must stand still. tests/allocrefused.tcyr holds the forms without `_a` to
+# a refusal in the same way.
+#
+# prani builds svara's tract and source and naad's filter itself, because the constructors
+# of the ones it pins only know alloc(). The first groups hold each of those to the
+# library's own, word for word.
+
+include "lib/hisab.cyr"
+include "lib/goonj.cyr"
+include "lib/naad.cyr"
+include "lib/svara.cyr"
+include "src/real.cyr"
+include "src/error.cyr"
+include "src/logging.cyr"
+include "src/rng.cyr"
+include "src/dsp.cyr"
+include "src/spatial.cyr"
+include "src/vocalization.cyr"
+include "src/fatigue.cyr"
+include "src/emotion.cyr"
+include "src/sequence.cyr"
+include "src/species.cyr"
+include "src/bridge.cyr"
+include "src/tract.cyr"
+include "src/voice.cyr"
+include "src/preset.cyr"
+include "src/stream.cyr"
+include "src/ffi.cyr"
+
+alloc_init();
+sakshi_set_level(SK_FATAL);   # each rate that svara refuses logs an error
+var SR = pr_from(44100);
+var SHORT = pr_div(pr_from(3), pr_from(50));   # 0.06 s
+
+# ================================================================
+# An Allocator whose bytes arrive full of 0x41. After al_left requests it refuses: every
+# one from there on, or with al_once the next one alone. al_asked counts them.
+# ================================================================
+var AL_BYTES = 0x1000000;   # 16 MiB, touched only as far as a case allocates
+var al_base = alloc(AL_BYTES);
+var al_at = 0;
+var al_left = 0 - 1;        # requests until the refusals begin; below 0, none come
+var al_once = 0;
+var al_asked = 0;
+
+# al_alloc(state, size) -- the next `size` bytes, all 0x41, or 0.
+fn al_alloc(state, size) {
+    al_asked = al_asked + 1;
+    if (al_left == 0) {
+        if (al_once == 1) { al_left = 0 - 1; }
+        return 0;
+    }
+    if (al_left > 0) { al_left = al_left - 1; }
+    if (size <= 0) { return 0; }
+    var n = (size + 15) & (0 - 16);
+    if (al_at + n > AL_BYTES) { return 0; }
+    var p = al_base + al_at;
+    al_at = al_at + n;
+    memset(p, 0x41, n);
+    return p;
+}
+# al_realloc(...) -- a fresh block with the old bytes copied in.
+fn al_realloc(state, old, old_size, new_size) {
+    var p = al_alloc(state, new_size);
+    if (p == 0) { return 0; }
+    var keep = old_size;
+    if (new_size < keep) { keep = new_size; }
+    if (old != 0) { memcpy(p, old, keep); }
+    return p;
+}
+# al_free(...) -- keeps everything until the reset, as an arena does.
+fn al_free(state, p) { return 0; }
+# al_reset(state) -- hand the same bytes out again.
+fn al_reset(state) { al_at = 0; return 0; }
+var AL = allocator_new(&al_alloc, &al_realloc, &al_free, &al_reset, 0);
+
+# al_open(left) -- everything back, and refusals after `left` requests.
+fn al_open(left) {
+    reset_via(AL);
+    al_left = left;
+    al_asked = 0;
+    return AL;
+}
+
+# ================================================================
+# FNV-1a over 64-bit words, in a word `h` of the caller's: two threads call at once below.
+# ================================================================
+# mix(h, v) -- fold v in.
+fn mix(h, v) { store64(h, (load64(h) ^ v) * 0x100000001B3); return 0; }
+# mix_part(h, p, size, skip) -- fold a struct in, but for the fields `skip` has a bit for.
+fn mix_part(h, p, size, skip) {
+    var i = 0;
+    while (i < size / 8) {
+        if (((skip >> i) & 1) == 0) { mix(h, load64(p + i * 8)); }
+        i = i + 1;
+    }
+    return 0;
+}
+# mix_vec(h, v) -- fold a vec's length and every element in.
+fn mix_vec(h, v) {
+    mix(h, vec_len(v));
+    return mix_part(h, load64(v), vec_len(v) * 8, 0);
+}
+# bit(offset) -- the bit that skips the field at `offset`.
+fn bit(offset) { return 1 << (offset / 8); }
+
+# mix_source(h, g) -- svara's source with its three generators.
+fn mix_source(h, g) {
+    mix_part(h, g, sizeof(SvGlottalSource), bit(offsetof(SvGlottalSource, rng))
+      | bit(offsetof(SvGlottalSource, aspiration_noise)) | bit(offsetof(SvGlottalSource, vibrato_lfo)));
+    mix_part(h, SvGlottalSource_rng(g), sizeof(SvRng), 0);
+    var noise = SvGlottalSource_aspiration_noise(g);
+    mix_part(h, noise, sizeof(NoiseGenerator), bit(offsetof(NoiseGenerator, rng))
+      | bit(offsetof(NoiseGenerator, pink_octaves)));
+    mix(h, load64(NoiseGenerator_rng(noise)));
+    mix_vec(h, NoiseGenerator_pink_octaves(noise));
+    var lfo = SvGlottalSource_vibrato_lfo(g);
+    mix_part(h, lfo, sizeof(Lfo), bit(offsetof(Lfo, rng)));
+    return mix(h, load64(Lfo_rng(lfo)));
+}
+# mix_tract(h, t) -- svara's tract with its filters, smoothers and formants. Whether the
+# formants lie in slots of their own is not looked at: prani's do from the start.
+fn mix_tract(h, t) {
+    mix_part(h, t, sizeof(SvVocalTract), bit(offsetof(SvVocalTract, filter))
+      | bit(offsetof(SvVocalTract, nasal_coupling))
+      | bit(offsetof(SvVocalTract, nasal_antiformant)) | bit(offsetof(SvVocalTract, subglottal_filter))
+      | bit(offsetof(SvVocalTract, gain)) | bit(offsetof(SvVocalTract, formants))
+      | bit(offsetof(SvVocalTract, formant_slots)));
+    mix_part(h, SvVocalTract_nasal_coupling(t), sizeof(SvSmoothedParam), 0);
+    mix_part(h, SvVocalTract_gain(t), sizeof(SvSmoothedParam), 0);
+    mix_part(h, SvVocalTract_nasal_antiformant(t), sizeof(BiquadFilter), 0);
+    mix_part(h, SvVocalTract_subglottal_filter(t), sizeof(BiquadFilter), 0);
+    var f = SvVocalTract_filter(t);
+    mix(h, SvFormantFilter_sample_rate(f));
+    mix_part(h, SvFormantFilter_dc(f), sizeof(SvDcBlocker), 0);
+    var bank = SvFormantFilter_bank(f);
+    mix_part(h, bank, sizeof(SvFormantBank), bit(offsetof(SvFormantBank, slot)) | bit(offsetof(SvFormantBank, trig)));
+    mix_part(h, SvFormantBank_slot(bank), SVARA_MAX_FORMANTS * SV_FSLOT_BYTES, 0);
+    mix_part(h, SvFormantBank_trig(bank), SVARA_MAX_FORMANTS * 64, 0);
+    var rec = SvVocalTract_formants(t);
+    mix(h, vec_len(rec));
+    var i = 0;
+    while (i < vec_len(rec)) { mix_part(h, vec_get(rec, i), sizeof(SvFormant), 0); i = i + 1; }
+    return 0;
+}
+
+var EMPTY = 0xCBF29CE484222325;
+# svara_run(tract, source) -- the hash of a tract and a source as they are, of what they
+# sound like while the mouth moves and while they are set back, and of what they are then.
+fn svara_run(tract, source) {
+    var h = EMPTY;
+    mix_tract(&h, tract);
+    mix_source(&h, source);
+    var round = 0;
+    while (round < 2) {
+        var i = 0;
+        while (i < 600) {
+            if (i == 200) {
+                var t[80];
+                var e = svara_tract_retarget(tract, svara_vowel_target_from_vowel_into(SVARA_VOWEL_I, &t));
+                mix(&h, e);
+            }
+            mix(&h, svara_tract_process_sample(tract, svara_glottal_next_sample(source)));
+            i = i + 1;
+        }
+        mix_tract(&h, tract);
+        mix_source(&h, source);
+        mix(&h, svara_tract_restart(tract));
+        mix(&h, svara_glottal_restart(source, f64_from(200)));
+        round = round + 1;
+    }
+    mix_tract(&h, tract);
+    mix_source(&h, source);
+    return h;
+}
+
+# ================================================================
+test_group("svara's tract and source, built here, are what svara builds");
+# 7,000 Hz and below hold only one of the schwa's formants, so svara falls back to that.
+var RATES: i64[7];
+RATES[0] = 192000; RATES[1] = 48000; RATES[2] = 44100; RATES[3] = 8000; RATES[4] = 7000; RATES[5] = 2000;
+RATES[6] = 1201;
+var k = 0;
+while (k < 7) {
+    var rate = f64_from(RATES[k]);
+    var ours = svara_run(_prani_svara_tract_new_a(al_open(0 - 1), rate),
+      _prani_svara_glottal_new_a(AL, f64_from(150), rate));
+    var theirs = svara_run(svara_tract_new(rate), svara_glottal_new(f64_from(150), rate));
+    assert_eq(ours, theirs, "at each rate, the same words and the same sound");
+    k = k + 1;
+}
+
+test_group("a tract that svara refuses, prani refuses");
+var NAN = 0x7FF8000000000000;
+var INF = 0x7FF0000000000000;
+var R64 = f64_from(44100);
+al_open(0 - 1);
+var BAD: i64[6];
+BAD[0] = 0; BAD[1] = f64_from(0 - 44100); BAD[2] = NAN; BAD[3] = INF;
+BAD[4] = f64_from(1000); BAD[5] = f64_from(1200);
+k = 0;
+while (k < 6) {
+    assert_eq(_prani_svara_tract_new_a(AL, BAD[k]), PRANI_ERR_SVARA, "a tract at a rate that is none, or too low");
+    assert_eq(svara_is_err(svara_tract_new(BAD[k])), 1, "which svara refuses too");
+    k = k + 1;
+}
+test_group("a source is refused with svara's own code");
+al_open(0 - 1);
+k = 0;
+while (k < 4) {
+    assert_eq(_prani_svara_glottal_new_a(AL, f64_from(100), BAD[k]), svara_glottal_new(f64_from(100), BAD[k]),
+      "at a rate that is none");
+    k = k + 1;
+}
+var PITCH: i64[4];
+PITCH[0] = f64_from(19); PITCH[1] = f64_from(2001); PITCH[2] = NAN; PITCH[3] = INF;
+k = 0;
+while (k < 4) {
+    assert_eq(_prani_svara_glottal_new_a(AL, PITCH[k], R64), svara_glottal_new(PITCH[k], R64),
+      "at a pitch that svara has not");
+    k = k + 1;
+}
+assert_eq(al_asked, 0, "with nothing taken");
+
+test_group("naad's filter, built here, is what naad builds");
+# words_off(a, b, size) -- how many words of two objects differ.
+fn words_off(a, b, size) {
+    if ((a <= 0) | (b <= 0)) { return size; }
+    var off = 0;
+    var i = 0;
+    while (i < size / 8) {
+        if (load64(a + i * 8) != load64(b + i * 8)) { off = off + 1; }
+        i = i + 1;
+    }
+    return off;
+}
+var HZ = f64_from(900);
+al_open(0 - 1);
+k = NAAD_FILTER_LOWPASS;
+while (k <= NAAD_FILTER_PEAK) {
+    assert_eq(words_off(_prani_biquad_new_a(AL, k, R64, HZ, F64_TWO), filter_biquad_new(k, R64, HZ, F64_TWO),
+        sizeof(BiquadFilter)), 0, "each type");
+    k = k + 1;
+}
+al_open(0 - 1);
+assert_eq(_prani_biquad_new_a(AL, 0, 0, HZ, F64_ONE), filter_biquad_new(0, 0, HZ, F64_ONE), "refused at no rate");
+assert_eq(_prani_biquad_new_a(AL, 0, R64, R64, F64_ONE), filter_biquad_new(0, R64, R64, F64_ONE), "above Nyquist");
+assert_eq(_prani_biquad_new_a(AL, 0, R64, HZ, 0), filter_biquad_new(0, R64, HZ, 0), "without a width");
+assert_eq(_prani_biquad_new_a(AL, 0, R64, HZ, NAN), filter_biquad_new(0, R64, HZ, NAN), "with a NaN for it");
+assert_eq(_prani_biquad_new_a(AL, 8, R64, HZ, F64_ONE), filter_biquad_new(8, R64, HZ, F64_ONE), "of no type");
+assert_eq(_prani_biquad_new_a(AL, 0 - 1, R64, HZ, F64_ONE), filter_biquad_new(0 - 1, R64, HZ, F64_ONE), "nor this");
+assert_eq(al_asked, 0, "with nothing taken");
+
+# ================================================================
+# The cases, f(al, arg, h): each returns 0 or the first error, and folds what it makes into
+# the word at `h`. `al` 0 means the forms without `_a`.
+# ================================================================
+# beast(al, sp) -- a voice that every builder has been at, tired as fatigue has it.
+#must_use
+fn beast(al, sp) {
+    var v = 0;
+    var state = 0;
+    var less = 0;
+    if (al == 0) { v = crvoice_new(sp); state = fatigue_new(); }
+    else { v = crvoice_new_a(al, sp); state = fatigue_new_a(al); }
+    if (prani_is_err(state) == 1) { return state; }
+    FatigueState_set_fatigue(state, pr_div(pr_from(1), pr_from(4)));
+    if (al == 0) { less = fatigue_modifiers(state); } else { less = fatigue_modifiers_a(al, state); }
+    if (prani_is_err(less) == 1) { return less; }
+    v = crvoice_with_size(v, pr_div(pr_from(11), pr_from(10)));
+    v = crvoice_with_f0_offset(v, FatigueModifiers_pitch_offset(less));
+    v = crvoice_with_breathiness(v, FatigueModifiers_breathiness_delta(less));
+    v = crvoice_with_jitter(v, pr_div(pr_from(1), pr_from(100)));
+    return crvoice_with_vocal_effort(v, FatigueModifiers_amplitude_scale(less));
+}
+
+var kept_asking = 0;
+# called(al, what, h) -- what kiran does for a call: a voice, a stream and a piece, and then
+# one piece after the other, in which nothing is asked for any more.
+fn called(al, what, h) {
+    var v = beast(al, what / 100);
+    var st = 0;
+    if (al == 0) { st = stream_new(v, what % 100, what % PRANI_INTENT_COUNT, SR, SHORT); }
+    else { st = stream_new_a(al, v, what % 100, what % PRANI_INTENT_COUNT, SR, SHORT); }
+    if (prani_is_err(st) == 1) { return st; }
+    var piece = 0;
+    var zeros = 0;
+    if (al == 0) { piece = prani_vec_with_capacity(300); } else { piece = prani_vec_with_capacity_a(al, 300); }
+    if (piece < 0) { return piece; }
+    if (al == 0) { zeros = prani_vec_push_zeros(piece, 300); } else { zeros = prani_vec_push_zeros_a(al, piece, 300); }
+    if (zeros < 0) { return zeros; }
+    var asked = al_asked;
+    mix(h, stream_total_samples(st));
+    while (stream_is_finished(st) == 0) {
+        var n = stream_fill_buffer(st, piece);
+        if (n == 0) { return stream_last_error(st); }
+        mix(h, n);
+        mix_vec(h, piece);
+    }
+    if (al_asked != asked) { kept_asking = kept_asking + 1; }
+    return stream_last_error(st);
+}
+
+# blocks(al, sp, h) -- a stream that makes a new vec for each block, and the empty one at its end.
+fn blocks(al, sp, h) {
+    var st = 0;
+    var bout = 0;
+    if (al == 0) { bout = species_bout_template(sp); } else { bout = species_bout_template_a(al, sp); }
+    if (prani_is_err(bout) == 1) { return bout; }
+    if (al == 0) {
+        st = stream_new(crvoice_new(sp), CallBout_vocalization(bout), CallBout_intent(bout), SR, SHORT);
+    }
+    else {
+        st = stream_new_a(al, crvoice_new_a(al, sp), CallBout_vocalization(bout), CallBout_intent(bout), SR, SHORT);
+    }
+    if (prani_is_err(st) == 1) { return st; }
+    var n = 1;
+    while (n > 0) {
+        var b = stream_next_block(st, 1000);
+        if (prani_is_err(b) == 1) { return b; }
+        mix_vec(h, b);
+        n = vec_len(b);
+    }
+    return 0;
+}
+
+# whole(al, sp, h) -- what a voice makes by itself: a whole call, a bout, a phrase of two
+# calls and a chorus. The voice knows where its memory is.
+fn whole(al, sp, h) {
+    var bout = 0;
+    var short = 0;
+    if (al == 0) { bout = species_bout_template(sp); } else { bout = species_bout_template_a(al, sp); }
+    if (prani_is_err(bout) == 1) { return bout; }
+    var voc = CallBout_vocalization(bout);
+    var v = beast(al, sp);
+    var call = crvoice_vocalize(v, voc, SR, SHORT);
+    if (prani_is_err(call) == 1) { return call; }
+    mix_vec(h, call);
+    if (al == 0) { short = sequence_call_bout_new(voc, 3, SHORT, SHORT, PRANI_INTENT_SOCIAL); }
+    else { short = sequence_call_bout_new_a(al, voc, 3, SHORT, SHORT, PRANI_INTENT_SOCIAL); }
+    if (prani_is_err(short) == 1) { return short; }
+    call = sequence_call_bout_synthesize(short, v, SR);
+    if (prani_is_err(call) == 1) { return call; }
+    mix_vec(h, call);
+    var e1 = 0;
+    var e2 = 0;
+    var parts = 0;
+    var phrase = 0;
+    if (al == 0) {
+        parts = prani_vec_new();
+        e1 = sequence_call_element_new(voc, SHORT, SHORT);
+        e2 = sequence_call_element_new(voc, SHORT, 0);
+    } else {
+        parts = prani_vec_new_a(al);
+        e1 = sequence_call_element_new_a(al, voc, SHORT, SHORT);
+        e2 = sequence_call_element_new_a(al, voc, SHORT, 0);
+    }
+    if (prani_is_err(parts) == 1) { return parts; }
+    if ((prani_is_err(e1) == 1) | (prani_is_err(e2) == 1)) { return PRANI_ERR_ALLOC; }
+    if (prani_vec_push(parts, e1) < 0) { return PRANI_ERR_ALLOC; }   # there is room
+    if (prani_vec_push(parts, e2) < 0) { return PRANI_ERR_ALLOC; }
+    if (al == 0) { phrase = sequence_call_phrase_new(parts, PRANI_INTENT_ALARM); }
+    else { phrase = sequence_call_phrase_new_a(al, parts, PRANI_INTENT_ALARM); }
+    if (prani_is_err(phrase) == 1) { return phrase; }
+    call = sequence_call_phrase_synthesize(phrase, v, SR);
+    if (prani_is_err(call) == 1) { return call; }
+    mix_vec(h, call);
+    var pack = 0;
+    if (al == 0) { pack = prani_vec_new(); } else { pack = prani_vec_new_a(al); }
+    if (prani_is_err(pack) == 1) { return pack; }
+    if (prani_vec_push(pack, v) < 0) { return PRANI_ERR_ALLOC; }
+    if (prani_vec_push(pack, v) < 0) { return PRANI_ERR_ALLOC; }
+    call = sequence_synthesize_chorus(pack, voc, PRANI_INTENT_MATING, SR, SHORT, SHORT);
+    if (prani_is_err(call) == 1) { return call; }
+    return mix_vec(h, call);
+}
+
+# purring(al, n, h) -- n samples of a cat's purr, which has a function of its own.
+fn purring(al, n, h) {
+    var idle = 0;
+    if (al == 0) { idle = prani_intent_modifiers(PRANI_INTENT_IDLE); }
+    else { idle = prani_intent_modifiers_a(al, PRANI_INTENT_IDLE); }
+    if (prani_is_err(idle) == 1) { return idle; }
+    var call = crvoice_synthesize_cat_purr(beast(al, PRANI_SP_CAT), SR, n, idle);
+    if (prani_is_err(call) == 1) { return call; }
+    return mix_vec(h, call);
+}
+
+# throat(al, sp, h) -- a tract by itself: the render of its species into a fresh vec, twice,
+# and a laryngeal and a syringeal one, for which a bee's has no source and takes one.
+fn throat(al, sp, h) {
+    var p = 0;
+    var o = 0;
+    var t = 0;
+    if (al == 0) { p = species_params(sp); o = crtract_options_new(PR_ONE, PR_ONE); t = crtract_new(p, SR); }
+    else { p = species_params_a(al, sp); o = crtract_options_new_a(al, PR_ONE, PR_ONE); t = crtract_new_a(al, p, SR); }
+    if (prani_is_err(o) == 1) { return o; }
+    if (prani_is_err(t) == 1) { return t; }
+    var f0 = SpeciesParams_f0_default(p);
+    var out = 0;
+    var i = 0;
+    while (i < 2) {
+        out = crtract_synthesize(t, f0, 500, o);
+        if (prani_is_err(out) == 1) { return out; }
+        mix_vec(h, out);
+        i = i + 1;
+    }
+    out = crtract_synthesize_laryngeal(t, pr_from(200), 500, o);
+    if (prani_is_err(out) == 1) {
+        if (out != PRANI_ERR_INVALID_SPECIES) { return out; }
+        mix(h, out);    # a snake and a cricket have no pitch that a throat makes
+    } else {
+        mix_vec(h, out);
+    }
+    out = crtract_synthesize_syringeal(t, pr_from(300), 500, o);
+    if (prani_is_err(out) == 1) {
+        if (out != PRANI_ERR_INVALID_SPECIES) { return out; }
+        mix(h, out);
+    } else {
+        mix_vec(h, out);
+    }
+    out = crtract_synthesize_purr(t, 500, pr_from(27));
+    if (prani_is_err(out) == 1) { return out; }
+    return mix_vec(h, out);
+}
+
+# preset(al, n, h) -- a stream of a voice from the n-th preset.
+fn preset(al, n, h) {
+    var all = 0;
+    var v = 0;
+    if (al == 0) { all = preset_all(); } else { all = preset_all_a(al); }
+    if (prani_is_err(all) == 1) { return all; }
+    var one = vec_get(all, n);
+    mix_part(h, one, sizeof(VoicePreset), bit(offsetof(VoicePreset, name)));
+    if (al == 0) { v = preset_build(one); } else { v = preset_build_a(al, one); }
+    if (prani_is_err(v) == 1) { return v; }
+    mix_part(h, v, sizeof(CreatureVoice), bit(offsetof(CreatureVoice, params)) | bit(offsetof(CreatureVoice, al)));
+    return mix_part(h, CreatureVoice_params(v), sizeof(SpeciesParams), 0);
+}
+
+var SMALL = 7 + 2 * 14;
+# small(al, w, h) -- what is left, one by one.
+fn small(al, w, h) {
+    var p = 0;
+    if (w < 7) {    # the intents
+        if (al == 0) { p = prani_intent_modifiers(w); } else { p = prani_intent_modifiers_a(al, w); }
+        if (prani_is_err(p) == 1) { return p; }
+        return mix_part(h, p, sizeof(IntentModifiers), 0);
+    }
+    var voc = (w - 7) % 14;
+    if (w < 21) {   # a pitch contour, and with it the objects that take no more than a number
+        if (al == 0) { p = crvoice_pitch_contour(voc, pr_from(300)); }
+        else { p = crvoice_pitch_contour_a(al, voc, pr_from(300)); }
+        if (prani_is_err(p) == 1) { return p; }
+        mix(h, PitchContour_base(p));
+        mix_vec(h, PitchContour_points(p));
+        if (al == 0) { p = dcblocker_new(); } else { p = dcblocker_new_a(al); }
+        if (prani_is_err(p) == 1) { return p; }
+        mix_part(h, p, sizeof(DcBlocker), 0);
+        if (al == 0) { p = prani_rng_new(w); } else { p = prani_rng_new_a(al, w); }
+        if (prani_is_err(p) == 1) { return p; }
+        mix_part(h, p, sizeof(PrRng), 0);
+        if (al == 0) { p = fatigue_modifiers_make(PR_HALF, PR_ONE, PR_HALF, PR_ONE); }
+        else { p = fatigue_modifiers_make_a(al, PR_HALF, PR_ONE, PR_HALF, PR_ONE); }
+        if (prani_is_err(p) == 1) { return p; }
+        mix_part(h, p, sizeof(FatigueModifiers), 0);
+        if (al == 0) { p = prani_intent_modifiers(PRANI_INTENT_COUNT); }    # an intent there is not
+        else { p = prani_intent_modifiers_a(al, PRANI_INTENT_COUNT); }
+        if (prani_is_err(p) == 1) { return p; }
+        mix_part(h, p, sizeof(IntentModifiers), 0);
+        if (al == 0) { p = crtract_options_default(); } else { p = crtract_options_default_a(al); }
+        if (prani_is_err(p) == 1) { return p; }
+        return mix_part(h, p, sizeof(SynthesisOptions), 0);
+    }
+    # a cat's mouth, where it moves, and a vec that grows from nothing
+    if (al == 0) { p = crvoice_formant_transition_contour(voc, PRANI_SP_CAT); }
+    else { p = crvoice_formant_transition_contour_a(al, voc, PRANI_SP_CAT); }
+    if (prani_is_err(p) == 1) { return p; }
+    if (p != 0) {
+        var at = 0;
+        if (al == 0) { at = crvoice_formant_transition_at(p, PR_HALF); }
+        else { at = crvoice_formant_transition_at_a(al, p, PR_HALF); }
+        if (prani_is_err(at) == 1) { return at; }
+        mix_part(h, at, sizeof(FormantBlend), 0);
+    }
+    var v = 0;
+    var e = 0;
+    if (al == 0) { v = prani_vec_with_capacity(0); } else { v = prani_vec_with_capacity_a(al, 0); }
+    if (v < 0) { return v; }
+    var i = 0;
+    while (i < 40) {
+        if (al == 0) { e = prani_vec_push(v, i); } else { e = prani_vec_push_a(al, v, i); }
+        if (e < 0) { return e; }
+        i = i + 1;
+    }
+    if (al == 0) { e = prani_vec_extend(v, v); } else { e = prani_vec_extend_a(al, v, v); }
+    if (e < 0) { return e; }
+    return mix_vec(h, v);
+}
+
+var refusals = 0;
+# held(name, f, arg) -- f(AL, arg, h) gives the hash that f(0, arg, h) does, twice over the
+# same bytes, and takes nothing from the global heap. Then it runs with every request
+# refused from the nth on, for one n after the other, and with the nth refused alone:
+# PRANI_ERR_ALLOC each time.
+fn held(name, f, arg) {
+    var want = EMPTY;
+    assert_eq(fncall3(f, 0, arg, &want), 0, name);
+    var before = alloc_used();
+    var got = EMPTY;
+    assert_eq(fncall3(f, al_open(0 - 1), arg, &got), 0, "out of the Allocator");
+    assert_eq(got, want, "the same bits");
+    var needs = al_asked;
+    got = EMPTY;
+    assert_eq(fncall3(f, al_open(needs), arg, &got), 0, "again, with nothing to spare");
+    assert_eq(got, want, "the same");
+    var wrong = 0;
+    var n = 0;
+    while (n < needs) {
+        if (fncall3(f, al_open(n), arg, &got) != PRANI_ERR_ALLOC) { wrong = wrong + 1; }
+        al_once = 1;
+        if (fncall3(f, al_open(n), arg, &got) != PRANI_ERR_ALLOC) { wrong = wrong + 1; }
+        al_once = 0;
+        refusals = refusals + 2;
+        n = n + 1;
+    }
+    assert(needs > 0, "it asked for memory");
+    assert_eq(wrong, 0, "every refusal is PRANI_ERR_ALLOC");
+    assert_eq(alloc_used() - before, 0, "nothing came from alloc()");
+    return 0;
+}
+
+test_group("every call of every species, piece by piece");
+var sp = 0;
+var calls = 0;
+while (sp < PRANI_SP_COUNT) {
+    var voc = 0;
+    while (voc < PRANI_VOC_COUNT) {
+        if (species_supports_vocalization(sp, voc) == 1) {
+            held("a call", &called, sp * 100 + voc);
+            calls = calls + 1;
+        }
+        voc = voc + 1;
+    }
+    sp = sp + 1;
+}
+assert(calls > 100, "there are more than a hundred");
+assert_eq(kept_asking, 0, "and no piece asked for anything");
+test_group("a stream that returns its blocks");
+sp = 0;
+while (sp < PRANI_SP_COUNT) { held("blocks", &blocks, sp); sp = sp + 1; }
+test_group("a voice by itself");
+held("a wolf", &whole, PRANI_SP_WOLF);
+held("a snake", &whole, PRANI_SP_SNAKE);
+held("a cricket", &whole, PRANI_SP_CRICKET);
+held("a cat that purrs", &purring, 2000);
+test_group("a tract by itself");
+sp = 0;
+while (sp < PRANI_SP_COUNT) { held("a tract", &throat, sp); sp = sp + 1; }
+test_group("the presets");
+k = 0;
+while (k < 11) { held("a preset", &preset, k); k = k + 1; }
+test_group("the small ones");
+k = 0;
+while (k < SMALL) { held("a small one", &small, k); k = k + 1; }
+fmt_int(refusals);
+println(" refusals");
+assert(refusals > 10000, "thousands of refusals");
+
+# ================================================================
+test_group("a fresh vec is the tract's, and one too short grows where prani's memory is");
+var heap_used = 0;
+var tract = crtract_new_a(al_open(0 - 1), species_params_a(AL, PRANI_SP_WOLF), SR);
+var own = prani_vec_with_capacity(100);
+var options = crtract_options_default_a(AL);
+heap_used = alloc_used();
+assert_eq(vec_len(crtract_synthesize_laryngeal_into(tract, pr_from(200), 50, options, own)), 50,
+  "a render into a vec with the room");
+assert_eq(alloc_used() - heap_used, 0, "takes nothing");
+al_asked = 0;
+assert_eq(vec_len(crtract_synthesize_laryngeal_into(tract, pr_from(200), 400, options, own)), 400,
+  "into one that has to grow");
+assert_eq(al_asked, 0, "it doesn't grow in the tract's Allocator");
+assert(alloc_used() - heap_used >= 3200, "but where it came from");
+
+test_group("a tract that is an error is passed on");
+assert_eq(crtract_synthesize(PRANI_ERR_ALLOC, pr_from(200), 50, options), PRANI_ERR_ALLOC, "a refused one");
+assert_eq(crtract_synthesize(0, pr_from(200), 50, options), PRANI_ERR_INVALID_TRACT, "and none at all");
+
+test_group("a voice from a document belongs to the global heap");
+var sb = str_builder_new();
+assert_eq(crvoice_to_json(crvoice_new(PRANI_SP_CAT), sb), 0, "a document");
+var back = crvoice_from_json_str(str_data(str_builder_build(sb)));
+assert(back > 0, "a voice out of it");
+assert_eq(CreatureVoice_al(back), prani_allocator(), "whose calls come from there");
+
+# ================================================================
+test_group("beside threads: calls in one arena");
+# alloc_push leads alloc() into an arena, and refuses for good from the first thread on. The
+# forms with `_a` don't need it. Two threads make a wolf howl forty times each, each in an
+# arena of its own.
+var HOWL = PRANI_SP_WOLF * 100 + PRANI_VOC_HOWL;
+var HEARD = EMPTY;
+assert_eq(called(0, HOWL, &HEARD), 0, "a howl");
+var WRONG: i64[2];
+var ARENAS: i64[2];
+ARENAS[0] = arena_allocator(0x40000);
+ARENAS[1] = arena_allocator(0x40000);
+# What each of them does.
+fn howler(k) {
+    var wrong = 0;
+    var i = 0;
+    while (i < 40) {
+        var got = EMPTY;
+        if (called(ARENAS[k], HOWL, &got) != 0) { wrong = wrong + 1; }
+        if (got != HEARD) { wrong = wrong + 1; }
+        reset_via(ARENAS[k]);
+        i = i + 1;
+    }
+    WRONG[k] = wrong;
+    return 0;
+}
+assert_eq(alloc_push(ARENAS[0]), 0, "without threads alloc() can be led into an arena");
+alloc_pop();
+var one = thread_create(&howler, 0);
+var other = thread_create(&howler, 1);
+assert((one != 0) & (other != 0), "two threads start");
+thread_join(one);
+thread_join(other);
+assert_eq(alloc_push(ARENAS[0]), 0 - 1, "and now it can't any more");
+assert_eq(WRONG[0] + WRONG[1], 0, "every howl is the same on both");
+var used = alloc_used();
+howler(0);
+assert_eq(WRONG[0], 0, "and here");
+assert_eq(alloc_used() - used, 0, "and forty of them leave nothing behind");
+
+var rc = assert_summary();
+if (rc > 255) { rc = 255; }
+syscall(SYS_EXIT, rc);

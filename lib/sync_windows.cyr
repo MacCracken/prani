@@ -1,0 +1,140 @@
+# sync_windows.cyr — Windows backend for lib/sync.cyr (do not include directly).
+# Mutex = lib/sync.cyr's THREE-STATE cell (0 free · 1 held, no waiters · 2 held, waiters may be
+# parked), parked on kernelbase's WaitOnAddress and woken by WakeByAddressSingle: the Linux futex
+# lock and the macOS __ulock lock, on the Windows wait-on-address primitive. The uncontended
+# lock / unlock is one CAS each and no call at all. MUTEX_SIZE (8) comes from the parent
+# lib/sync.cyr and a zeroed cell is a free lock, as SRWLOCK_INIT was.
+#
+# ⚠ NO atomic_fence HERE, unlike the Linux and macOS arms. PE is x86_64 only, where atomic_cas is
+# `lock cmpxchg` — a full barrier, so the CAS that takes the lock is its acquire and the CAS (or
+# the plain store, a release under x86's TSO) that frees it is its release. Each fence is an
+# `mfence`: with them the uncontended lock / unlock pair measured 61 – 64 ns on cass, without
+# them 35 – 39 ns, against the SRWLOCK's 30 – 33 ns and two bare CAS's 28 – 32 ns (sync_mutex_
+# contended.tcyr's instrument, 2026-12-14). A Windows target on another arch must add them back.
+#
+# WHY NOT SRWLOCK ANY MORE (6.7.21). Through 6.7.20 the mutex was an in-place SRWLOCK driven by
+# the kernel32 reroutes 0xF008 / 0xF009 / 0xF00A. An SRWLOCK cannot be waited on with a deadline
+# (there is TryAcquireSRWLockExclusive, but no timed acquire), so mutex_timedlock could not exist
+# on Windows and the portable surface stayed new / lock / unlock
+# (issues/archived/2026-12-08-sync-has-no-trylock-or-timed-lock.md). lib/thread_win.cyr's channel keeps
+# its own inline SRWLOCK (it never calls mutex_*). CHANGELOG [6.7.21]
+#
+# HOW IT IS CALLED. No PE reroute takes WaitOnAddress / WakeByAddressSingle, and kernel32 does not
+# export WaitOnAddress (measured on cass and under wine): both live in kernelbase.dll (Windows 8
+# and later), which every Windows process has loaded. Both are found once through
+# GetModuleHandleA / GetProcAddress (0xF013 / 0xF014) and called with callptr — lib/net.cyr's
+# ws2_32 sendto shape. WaitOnAddress(addr, &cmp, 8, ms) compares the 8-byte cell with `cmp` (2)
+# and sleeps only while they are equal; its BOOL is never read — the CAS in the loop is the
+# predicate, exactly as for FUTEX_WAIT and __ulock_wait.
+# ⚠ Where kernelbase has no WaitOnAddress (before Windows 8) a waiter Sleeps 1 ms between tries
+# instead of parking, and unlock has nothing to wake: slower, never wrong.
+
+# kernelbase!WaitOnAddress, resolved once (0 when it cannot be found). WakeByAddressSingle is
+# stored FIRST, so a thread that sees the wait pointer sees the wake pointer too (x86 stores are
+# ordered). Two threads racing the first call store the same pointers.
+var _sync_wait_p = 0;
+var _sync_wake_p = 0;
+fn _sync_win_wait_fn(): i64 {
+    if (_sync_wait_p != 0) { return _sync_wait_p; }
+    var kb = syscall(0xF013, "kernelbase.dll");                    # GetModuleHandleA
+    if (kb == 0) { return 0; }
+    _sync_wake_p = syscall(0xF014, kb, "WakeByAddressSingle");    # GetProcAddress
+    if (_sync_wake_p == 0) { return 0; }
+    _sync_wait_p = syscall(0xF014, kb, "WaitOnAddress");
+    return _sync_wait_p;
+}
+
+# Park while the cell still holds 2, for at most `ms` milliseconds (0xFFFFFFFF = INFINITE).
+fn _mutex_park(m, ms): i64 {
+    var f = _sync_win_wait_fn();
+    if (f == 0) {
+        syscall(0xF00F, 1);                    # Sleep(1): no WaitOnAddress on this Windows
+        return 0;
+    }
+    var cmp[8];
+    store64(&cmp, 2);
+    callptr(f, m, &cmp, 8, ms);                # WaitOnAddress(m, &cmp, 8, ms)
+    return 0;
+}
+
+# Nanoseconds left -> WaitOnAddress's timeout: whole milliseconds rounded UP, in [1, 0xFFFFFFFE]
+# (a DWORD whose 0xFFFFFFFF is INFINITE; 0 would return at once and spin). A longer wait is cut at
+# ~49.7 days and the caller's loop parks again.
+fn _mutex_win_ms(left): i64 {
+    if (left >= 4294967294000000) { return 4294967294; }
+    var ms = (left + 999999) / 1000000;
+    if (ms < 1) { return 1; }
+    return ms;
+}
+
+# Allocate an unlocked mutex: an 8-byte cell holding the 0/1/2 state.
+fn mutex_new(): i64 {
+    alloc_init();
+    var m = alloc(MUTEX_SIZE);
+    if (m == 0) { return 0; }
+    store64(m, 0);
+    return m;
+}
+
+# Blocking acquire. Uncontended: one CAS, no call.
+fn mutex_lock(m): i64 {
+    # Fast path — free -> held-without-waiters.
+    if (atomic_cas(m, 0, 1) == 1) { return 0; }
+    _mutex_wait(m, 0, 0);
+    return 0;
+}
+
+# Non-blocking acquire: 1 when it took the lock, 0 when it is held. One CAS, never a call.
+fn mutex_trylock(m): i64 {
+    if (atomic_cas(m, 0, 1) == 1) { return 1; }
+    return 0;
+}
+
+# Acquire by `deadline_ns` (absolute, clock_now_ns): 1 when taken, 0 when the deadline passed
+# first. Uncontended it is mutex_trylock's one CAS.
+fn mutex_timedlock(m, deadline_ns): i64 {
+    if (atomic_cas(m, 0, 1) == 1) { return 1; }
+    return _mutex_wait(m, 1, deadline_ns);
+}
+
+# The contended acquire, shared by mutex_lock (timed 0: no deadline) and mutex_timedlock: 1 once
+# the lock is taken, 0 when `deadline` passed first. lib/sync.cyr's Linux _mutex_wait over
+# WaitOnAddress: announce ourselves by moving the cell to 2, then park on 2. The timeout is
+# relative, so it is recomputed from the deadline on every pass; the deadline is compared, never
+# subtracted first (INT64_MIN cannot wrap into a long wait). A waiter that parked and then gives
+# up leaves the cell at 2 or takes it — lib/sync.cyr's header, the ⚠ timed waiter.
+fn _mutex_wait(m, timed, deadline): i64 {
+    var ms = 0xFFFFFFFF;        # INFINITE
+    var parked = 0;
+    while (atomic_cas(m, 0, 2) == 0) {
+        var expired = 0;
+        if (timed == 1) {
+            var now = clock_now_ns();
+            if (deadline <= now) {
+                if (parked == 0) { return 0; }    # took no wake: a plain trylock's answer
+                expired = 1;
+            }
+            if (expired == 0) { ms = _mutex_win_ms(deadline - now); }
+        }
+        if (expired == 0) {
+            _mutex_park(m, ms);
+            parked = 1;
+        }
+        # If the cell is held-WITHOUT-waiters, upgrade it to 2 before parking again —
+        # otherwise the holder's unlock takes the no-call path and never wakes us.
+        atomic_cas(m, 1, 2);
+        if (expired == 1 && atomic_load(m) == 2) { return 0; }
+    }
+    return 1;
+}
+
+# Release. Calls WakeByAddressSingle ONLY when the cell says a waiter may be parked.
+fn mutex_unlock(m): i64 {
+    # A successful 1->0 proves the pre-value was 1: held, and nobody announced themselves.
+    if (atomic_cas(m, 1, 0) == 1) { return 0; }
+    # Otherwise the cell is 2. Clear it and wake exactly one; whoever wins re-acquires AS 2, so
+    # any remaining waiters stay reachable.
+    atomic_store(m, 0);
+    if (_sync_win_wait_fn() != 0) { callptr(_sync_wake_p, m); }   # WakeByAddressSingle(m)
+    return 0;
+}

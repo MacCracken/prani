@@ -71,6 +71,20 @@ Every constructor returns a negative `PRANI_ERR_*` on failure, including
 error handle straight back. So checking the final result with `prani_is_err` is
 enough.
 
+Nothing is freed on its own. A host that makes calls all the time gives each an arena, and
+takes it back afterwards: every constructor has a form that takes the Allocator first
+(2.4.2, [ADR-0019](docs/adr/0019-constructors-take-an-allocator.md)), and it works beside
+running threads:
+
+```cyrius
+var al = arena_allocator_growable(1 << 16);   # once
+var voice = crvoice_with_size(crvoice_new_a(al, PRANI_SP_WOLF), pr_of64(1.1));
+var howl = stream_new_a(al, voice, PRANI_VOC_HOWL, PRANI_INTENT_SOCIAL, pr_from(48000), pr_from(2));
+if (prani_is_err(howl) == 1) { return howl; }  # also when the arena has nothing left
+# ... stream_fill_buffer until stream_is_finished ...
+reset_via(al);                                 # the voice and the stream are gone
+```
+
 Five worked programs live in [`docs/examples/`](docs/examples/) — start with
 `basic.cyr`. Each one includes the published `dist/prani.cyr` exactly as a
 consumer would, and CI builds and runs all five on every push, so they cannot
@@ -94,7 +108,7 @@ include "lib/prani.cyr"
 ```toml
 [deps.prani]
 git = "https://github.com/MacCracken/prani.git"
-tag = "2.4.1"
+tag = "2.4.2"
 modules = ["dist/prani.cyr"]
 ```
 

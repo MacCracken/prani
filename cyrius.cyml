@@ -92,6 +92,11 @@ stdlib = [
 # 'sakshi'". The floor under consumers is cyrius 6.7.23: hisab 3.6.0 declares
 # functions that return `f32`, which 6.7.22 refuses to compile.
 
+# Test builds only: tests/allocator.tcyr starts threads, because alloc_push refuses from the
+# first one on. Neither the library nor its bundle takes them.
+[test]
+stdlib = ["thread"]
+
 # svara — human/formant vocal synthesis primitives. prani consumes svara's
 # GlottalSource / FormantFilter / VocalTract surface (tract.cyr, voice.cyr)
 # from the single monolithic dist bundle. The bundle references naad + hisab +

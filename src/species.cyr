@@ -388,7 +388,17 @@ struct SpeciesParams {
 fn species_params_make(apparatus, f0_min, f0_max, f0_default, tract_scale,
   formant0, formant1, formant2, bandwidth0, bandwidth1, bandwidth2,
   breathiness, jitter, shimmer, spectral_tilt, resonance_seed) {
-    var p = prani_alloc(sizeof(SpeciesParams));
+    return species_params_make_a(prani_allocator(), apparatus, f0_min, f0_max, f0_default, tract_scale,
+      formant0, formant1, formant2, bandwidth0, bandwidth1, bandwidth2,
+      breathiness, jitter, shimmer, spectral_tilt, resonance_seed);
+}
+
+# species_params_make_a -- the same, from the Allocator `al` (ADR-0019).
+#must_use
+fn species_params_make_a(al, apparatus, f0_min, f0_max, f0_default, tract_scale,
+  formant0, formant1, formant2, bandwidth0, bandwidth1, bandwidth2,
+  breathiness, jitter, shimmer, spectral_tilt, resonance_seed) {
+    var p = prani_alloc_a(al, sizeof(SpeciesParams));
     if (p < 0) { return p; }   # PRANI_ERR_ALLOC (2.2.0)
     species_params_make_into(p,
       apparatus, f0_min, f0_max, f0_default, tract_scale,
@@ -432,7 +442,13 @@ fn species_params_make_into(p, apparatus, f0_min, f0_max, f0_default, tract_scal
 # from the per-species table. The table itself lives in species_params_into.
 #must_use
 fn species_params(species) {
-    var p = prani_alloc(sizeof(SpeciesParams));
+    return species_params_a(prani_allocator(), species);
+}
+
+# species_params_a -- the same, from the Allocator `al` (ADR-0019).
+#must_use
+fn species_params_a(al, species) {
+    var p = prani_alloc_a(al, sizeof(SpeciesParams));
     if (p < 0) { return p; }   # PRANI_ERR_ALLOC (2.2.0)
     return species_params_into(p, species);
 }
@@ -588,44 +604,50 @@ fn species_supports_vocalization(species, voc) {
 # verbatim from the oracle match arms, built via sequence_call_bout_new.
 #must_use
 fn species_bout_template(species) {
+    return species_bout_template_a(prani_allocator(), species);
+}
+
+# species_bout_template_a -- the same, from the Allocator `al` (ADR-0019).
+#must_use
+fn species_bout_template_a(al, species) {
     if (species == PRANI_SP_WOLF) {
-        return sequence_call_bout_new(PRANI_VOC_HOWL, 3, pr_from(3), pr_from(2), PRANI_INTENT_SOCIAL);
+        return sequence_call_bout_new_a(al, PRANI_VOC_HOWL, 3, pr_from(3), pr_from(2), PRANI_INTENT_SOCIAL);
     }
     if (species == PRANI_SP_DOG) {
-        return sequence_call_bout_new(PRANI_VOC_BARK, 5, PR_DUR_0_15, PR_DUR_0_25, PRANI_INTENT_ALARM);
+        return sequence_call_bout_new_a(al, PRANI_VOC_BARK, 5, PR_DUR_0_15, PR_DUR_0_25, PRANI_INTENT_ALARM);
     }
     if (species == PRANI_SP_CAT) {
-        return sequence_call_bout_new(PRANI_VOC_HOWL, 2, PR_DUR_0_6, pr_from(1), PRANI_INTENT_SOCIAL);
+        return sequence_call_bout_new_a(al, PRANI_VOC_HOWL, 2, PR_DUR_0_6, pr_from(1), PRANI_INTENT_SOCIAL);
     }
     if (species == PRANI_SP_LION) {
-        return sequence_call_bout_new(PRANI_VOC_ROAR, 4, pr_from(2), PR_DUR_1_5, PRANI_INTENT_TERRITORIAL);
+        return sequence_call_bout_new_a(al, PRANI_VOC_ROAR, 4, pr_from(2), PR_DUR_1_5, PRANI_INTENT_TERRITORIAL);
     }
     if (species == PRANI_SP_SONGBIRD) {
-        return sequence_call_bout_new(PRANI_VOC_TRILL, 6, PR_DUR_0_3, PR_DUR_0_15, PRANI_INTENT_MATING);
+        return sequence_call_bout_new_a(al, PRANI_VOC_TRILL, 6, PR_DUR_0_3, PR_DUR_0_15, PRANI_INTENT_MATING);
     }
     if (species == PRANI_SP_CROW) {
-        return sequence_call_bout_new(PRANI_VOC_SCREECH, 4, PR_DUR_0_2, PR_DUR_0_3, PRANI_INTENT_ALARM);
+        return sequence_call_bout_new_a(al, PRANI_VOC_SCREECH, 4, PR_DUR_0_2, PR_DUR_0_3, PRANI_INTENT_ALARM);
     }
     if (species == PRANI_SP_RAPTOR) {
-        return sequence_call_bout_new(PRANI_VOC_SCREECH, 2, PR_DUR_0_8, PR_DUR_1_5, PRANI_INTENT_TERRITORIAL);
+        return sequence_call_bout_new_a(al, PRANI_VOC_SCREECH, 2, PR_DUR_0_8, PR_DUR_1_5, PRANI_INTENT_TERRITORIAL);
     }
     if (species == PRANI_SP_SNAKE) {
-        return sequence_call_bout_new(PRANI_VOC_HISS, 1, PR_DUR_1_5, pr_from(0), PRANI_INTENT_THREAT);
+        return sequence_call_bout_new_a(al, PRANI_VOC_HISS, 1, PR_DUR_1_5, pr_from(0), PRANI_INTENT_THREAT);
     }
     if (species == PRANI_SP_CROCODILIAN) {
-        return sequence_call_bout_new(PRANI_VOC_RUMBLE, 3, PR_TS_2_5, pr_from(2), PRANI_INTENT_TERRITORIAL);
+        return sequence_call_bout_new_a(al, PRANI_VOC_RUMBLE, 3, PR_TS_2_5, pr_from(2), PRANI_INTENT_TERRITORIAL);
     }
     if (species == PRANI_SP_CRICKET) {
-        return sequence_call_bout_new(PRANI_VOC_STRIDULATE, 8, PR_DUR_0_5, PR_DUR_0_3, PRANI_INTENT_MATING);
+        return sequence_call_bout_new_a(al, PRANI_VOC_STRIDULATE, 8, PR_DUR_0_5, PR_DUR_0_3, PRANI_INTENT_MATING);
     }
     if (species == PRANI_SP_BEE) {
-        return sequence_call_bout_new(PRANI_VOC_BUZZ, 1, pr_from(2), pr_from(0), PRANI_INTENT_IDLE);
+        return sequence_call_bout_new_a(al, PRANI_VOC_BUZZ, 1, pr_from(2), pr_from(0), PRANI_INTENT_IDLE);
     }
     if (species == PRANI_SP_DRAGON) {
-        return sequence_call_bout_new(PRANI_VOC_ROAR, 2, pr_from(3), pr_from(2), PRANI_INTENT_THREAT);
+        return sequence_call_bout_new_a(al, PRANI_VOC_ROAR, 2, pr_from(3), pr_from(2), PRANI_INTENT_THREAT);
     }
     # PRANI_SP_FANTASY (default / fallthrough).
-    return sequence_call_bout_new(PRANI_VOC_GROWL, 3, pr_from(1), pr_from(1), PRANI_INTENT_IDLE);
+    return sequence_call_bout_new_a(al, PRANI_VOC_GROWL, 3, pr_from(1), pr_from(1), PRANI_INTENT_IDLE);
 }
 
 # ================================================================

@@ -39,6 +39,7 @@ Decisions about prani — what we chose, the context, and the consequences we ac
 | [0016](0016-a-voice-goes-on-from-block-to-block.md) | A voice goes on from block to block | Accepted |
 | [0017](0017-all-voices-at-one-level.md) | All voices are at one level, before anything is added to them | Accepted |
 | [0018](0018-a-stream-is-the-whole-call.md) | A stream is the whole call, and a call is its stream | Accepted |
+| [0019](0019-constructors-take-an-allocator.md) | Constructors take an Allocator | Accepted |
 
 0001–0003 come out of the 2.0.3 P(-1) sweep
 ([`docs/audit/2026-08-30-audit.md`](../audit/2026-08-30-audit.md)). Each records a
@@ -108,3 +109,6 @@ kiran. 0016 finishes what 0009 began: the source, what rings in the mouth and a 
 tones go on from block to block, where each began anew every 20 ms. 0017 brings each voice
 to one level, so that what a call adds to it goes with it and does not drown it. 0018 makes
 the stream the one loop there is, so a stream is the whole call to the last bit.
+
+0019 is 2.4.2, for kiran too: the memory of a call comes from where the host says, and all
+of a creature's tract with it, so 0008 now holds for what svara's constructors allocated.

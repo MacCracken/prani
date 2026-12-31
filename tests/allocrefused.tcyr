@@ -14,13 +14,12 @@
 # THE MECHANISM. cycc keeps the last definition of a function, so this suite
 # redefines two:
 #   prani_alloc_raw  -- prani's allocator. Refusing here refuses prani's requests
-#                       and nobody else's: svara's own allocations do not pass
-#                       through it, and stop at the null page when refused
-#                       (svara ADR-0009), which would end the run, not fail it.
+#                       and nobody else's: what svara's own constructors allocate does
+#                       not pass through it. Since 2.4.2 prani calls none of them.
 #   alloc            -- the stdlib's, as svara's and naad's suites replace it: a
-#                       bump arena on one private mapping. Refusing HERE reaches
-#                       naad's constructors, which report a refusal (naad
-#                       ADR-0010), and the two places prani passes that on.
+#                       bump arena on one private mapping. Refusing HERE refuses every
+#                       request there is, so the groups at the end would find one that a
+#                       tract makes past prani's allocator.
 # While armed each counts requests and refuses one:
 #   FI_ONE   the Nth request only
 #   FI_FROM  the Nth request and every later one (a heap that stays exhausted)
@@ -595,101 +594,66 @@ assert_eq(ffi_bad, 0, "every refusal is the FFI's null, or a fill's last_error o
 assert_eq(fi_past(&case_ffi, ffi_n), vec_len(FILL_BUF), "control: unrefused, the fill writes the whole buffer");
 
 # ================================================================
-# What naad reports, prani passes on. naad 2.3.4+ returns NAAD_ERR_ALLOCATION
-# from filter_biquad_new, noise_new and modulation_lfo_new for any of their own
-# refused allocations (naad ADR-0010). Those are stdlib requests, so they are
-# refused through `alloc`, in the window each one occupies. The windows are
-# measured: the callee alone, then its offset inside the caller.
+# A tract stands on svara's tract and source and on naad's filter. Through 2.4.1 their
+# constructors made those, from `alloc` and past prani's allocator: refusing each of a
+# wolf's 29 requests in turn ended the process 18 times, inside svara, and came back as
+# PRANI_ERR_SVARA 8 times. Since 2.4.2 prani makes all of it (ADR-0019). So the refusals
+# here are made in `alloc`, where anything that still went past would be seen.
 # ================================================================
-test_group("naad's refusal in crtract_new's bandpass is PRANI_ERR_ALLOC");
-var nb_params = species_params(PRANI_SP_SNAKE);
-ga_arm(FI_ONE, 0);
-var nb_tr = svara_tract_new(pr_to64(SR8));
-var nb_svara = ga_disarm();
-ga_arm(FI_ONE, 0);
-var nb_f0 = pr_to64(SpeciesParams_formant0(nb_params));
-var nb_f = filter_biquad_new(NAAD_FILTER_BANDPASS, pr_to64(SR8), nb_f0, f64_from(2));
-var nb_naad = ga_disarm();
-assert_gt(nb_naad, 0, "control: naad's bandpass allocates");
-assert_gt(nb_svara, 0, "control: and svara's tract does, first");
-# crtract_new's order: svara_tract_new, the (stack) target, then the bandpass.
-var nb_k = 1;
-var nb_ok = 0;
-while (nb_k <= nb_naad) {
-    ga_arm(FI_ONE, nb_svara + nb_k);
-    var nb_r = crtract_new(nb_params, SR8);
+# tr_refused(params) -- how many of the requests that crtract_new makes of the stdlib don't
+# come back as PRANI_ERR_ALLOC when they are refused, alone and with all after them, or -1
+# when it makes one past prani's allocator or fewer than 15.
+fn tr_refused(params) {
+    ga_arm(FI_ONE, 0);
+    fi_arm(FI_ONE, 0);
+    var whole = crtract_new(params, SR8);
+    var prani_n = fi_disarm();
+    var n = ga_disarm();
+    if (prani_is_err(whole) == 1) { return 0 - 1; }
+    if ((n != prani_n) | (n < 15)) { return 0 - 1; }
+    var bad = 0;
+    var k = 1;
+    while (k <= n) {
+        ga_arm(FI_ONE, k);
+        if (crtract_new(params, SR8) != PRANI_ERR_ALLOC) { bad = bad + 1; }
+        ga_disarm();
+        ga_arm(FI_FROM, k);
+        if (crtract_new(params, SR8) != PRANI_ERR_ALLOC) { bad = bad + 1; }
+        ga_disarm();
+        k = k + 1;
+    }
+    ga_arm(FI_ONE, n + 1);
+    if (prani_is_err(crtract_new(params, SR8)) == 1) { bad = bad + 1; }   # past the last one
     ga_disarm();
-    if (nb_r == PRANI_ERR_ALLOC) { nb_ok = nb_ok + 1; }
-    nb_k = nb_k + 1;
+    return bad;
 }
-assert_eq(nb_ok, nb_naad, "each of the bandpass's refusals comes back as PRANI_ERR_ALLOC");
-ga_arm(FI_ONE, 0);
-var nb_ref = crtract_new(nb_params, SR8);
-var nb_total = ga_disarm();
-assert_gte(nb_total, nb_svara + nb_naad + 1, "control: crtract_new makes svara's, then naad's, then its own requests");
-ga_arm(FI_ONE, nb_svara + nb_naad + 1);
-assert_eq(crtract_new(nb_params, SR8), PRANI_ERR_ALLOC, "control: the request after the window is prani's own");
-ga_disarm();
-ga_arm(FI_ONE, nb_total + 1);
-var nb_past = crtract_new(nb_params, SR8);
-ga_disarm();
-assert_eq(prani_is_err(nb_past), 0, "control: refusing one past the last request, crtract_new builds");
+test_group("every refusal in a tract is PRANI_ERR_ALLOC, svara's and naad's parts included");
+assert_eq(tr_refused(species_params(PRANI_SP_WOLF)), 0, "a wolf's, with a source");
+assert_eq(tr_refused(species_params(PRANI_SP_SNAKE)), 0, "a snake's, with naad's bandpass");
+assert_eq(tr_refused(species_params(PRANI_SP_BEE)), 0, "a bee's, with neither");
 
-test_group("naad's refusal in svara's glottal source is reported, not rendered");
-# svara_glottal_new: its source and rng (svara's own), then noise_new and
-# modulation_lfo_new (naad's), which svara 3.6.4+ reports as SVARA_ERR_COMPUTATION.
-ga_arm(FI_ONE, 0);
-var ng_g = svara_glottal_new(pr_to64(F220), pr_to64(SR8));
-var ng_all = ga_disarm();
-ga_arm(FI_ONE, 0);
-var ng_nz = noise_new(NOISE_WHITE, 42);
-var ng_noise = ga_disarm();
-ga_arm(FI_ONE, 0);
-# naad is f64 in both builds (ADR-0010), so its rate and sample rate are f64 here too.
-var ng_lf = modulation_lfo_new(MODULATION_LFO_SINE, 0x3F50624DD2F1A9FC, pr_to64(SR8));
-var ng_lfo = ga_disarm();
-var ng_own = ng_all - ng_noise - ng_lfo;
-assert_gt(ng_noise + ng_lfo, 0, "control: naad's two constructors allocate");
-assert_gte(ng_own, 1, "control: svara's own requests come first");
-# crtract_new builds a voiced tract's source last (2.4.0), so the source's requests are
-# the last ones a wolf's makes.
-var ng_wolf = species_params(PRANI_SP_WOLF);
-ga_arm(FI_ONE, 0);
-var ng_ref = crtract_new(ng_wolf, SR8);
-var ng_total = ga_disarm();
-assert_eq(prani_is_err(ng_ref), 0, "control: unrefused, crtract_new builds");
-assert_gt(ng_total, ng_all, "control: and makes more requests than the source's");
-var ng_j = ng_own + 1;
-var ng_new = 0;
-while (ng_j <= ng_all) {
-    ga_arm(FI_ONE, ng_total - ng_all + ng_j);
-    var ng_c = crtract_new(ng_wolf, SR8);
-    ga_disarm();
-    if (ng_c == PRANI_ERR_SVARA) { ng_new = ng_new + 1; }
-    ng_j = ng_j + 1;
-}
-assert_eq(ng_new, ng_noise + ng_lfo, "each naad refusal in the source is crtract_new's PRANI_ERR_SVARA");
+test_group("and so is every one in a source that a render makes");
 # A bee's tract has no source, so a laryngeal render asked of it makes one per call.
 var ng_tract = crtract_new(species_params(PRANI_SP_BEE), SR8);
 var ng_opts = crtract_options_new(0, HALF);
 var ng_out = prani_vec_new();
 prani_vec_push_zeros(ng_out, 400);
-vec_truncate(ng_out, 0);
-# the _into form allocates nothing of prani's before svara_glottal_new, so the
-# source's requests are this call's first.
-var ng_k = ng_own + 1;
+ga_arm(FI_ONE, 0);
+var ng_good = crtract_synthesize_laryngeal_into(ng_tract, F220, 400, ng_opts, ng_out);
+var ng_n = ga_disarm();
+assert_eq(prani_is_err(ng_good), 0, "control: unrefused, it renders");
+assert_eq(vec_len(ng_out), 400, "control: all 400 samples");
+assert_gte(ng_n, 6, "control: and makes a source, its generators and naad's two");
+var ng_k = 1;
 var ng_ok = 0;
-while (ng_k <= ng_all) {
+while (ng_k <= ng_n) {
     ga_arm(FI_ONE, ng_k);
     var ng_r = crtract_synthesize_laryngeal_into(ng_tract, F220, 400, ng_opts, ng_out);
     ga_disarm();
-    if (ng_r == PRANI_ERR_SVARA) { ng_ok = ng_ok + 1; }
+    if (ng_r == PRANI_ERR_ALLOC) { ng_ok = ng_ok + 1; }
     ng_k = ng_k + 1;
 }
-assert_eq(ng_ok, ng_noise + ng_lfo, "each naad refusal in the source is PRANI_ERR_SVARA, never audio");
-var ng_good = crtract_synthesize_laryngeal_into(ng_tract, F220, 400, ng_opts, ng_out);
-assert_eq(prani_is_err(ng_good), 0, "control: unrefused, the same call renders");
-assert_eq(vec_len(ng_out), 400, "control: all 400 samples");
+assert_eq(ng_ok, ng_n, "each refusal is PRANI_ERR_ALLOC, never audio");
 
 var rc = assert_summary();
 syscall(SYS_EXIT, rc);

@@ -152,7 +152,13 @@ struct SynthesisOptions { subharmonic_amp; perturbation_scale; }
 # options_default -- SynthesisOptions::default() (both fields 0.0).
 #must_use
 fn crtract_options_default() {
-    var o = prani_alloc(sizeof(SynthesisOptions));
+    return crtract_options_default_a(prani_allocator());
+}
+
+# crtract_options_default_a -- the same, from the Allocator `al` (ADR-0019).
+#must_use
+fn crtract_options_default_a(al) {
+    var o = prani_alloc_a(al, sizeof(SynthesisOptions));
     if (o < 0) { return o; }   # PRANI_ERR_ALLOC (2.2.0)
     SynthesisOptions_set_subharmonic_amp(o, 0);
     SynthesisOptions_set_perturbation_scale(o, 0);
@@ -162,7 +168,13 @@ fn crtract_options_default() {
 # options_new -- explicit constructor for tests / callers.
 #must_use
 fn crtract_options_new(subharmonic_amp, perturbation_scale) {
-    var o = prani_alloc(sizeof(SynthesisOptions));
+    return crtract_options_new_a(prani_allocator(), subharmonic_amp, perturbation_scale);
+}
+
+# crtract_options_new_a -- the same, from the Allocator `al` (ADR-0019).
+#must_use
+fn crtract_options_new_a(al, subharmonic_amp, perturbation_scale) {
+    var o = prani_alloc_a(al, sizeof(SynthesisOptions));
     if (o < 0) { return o; }   # PRANI_ERR_ALLOC (2.2.0)
     SynthesisOptions_set_subharmonic_amp(o, subharmonic_amp);
     SynthesisOptions_set_perturbation_scale(o, perturbation_scale);
@@ -188,13 +200,14 @@ fn crtract_options_new(subharmonic_amp, perturbation_scale) {
 #                  [0, 1) (2.4.1, ADR-0016). f64 in both builds: phase stays f64
 #                  (ADR-0010).
 #   phase64      : `phase` before it was rounded, in the f32 build (crtract_phase64)
+#   al           : the Allocator it came from, for what its renders make (ADR-0019)
 # serde RESTORED via crtract_to_json / crtract_from_json_str (below): the
 # reconstructable state roundtrips; the opaque svara tract is rebuilt from params.
 # ================================================================
 #derive(accessors)
 struct CreatureTract {
     tract; params; rng; sample_rate; phase; dc_blocker; noise_filter;
-    clock; glottal; sounding; tone1; tone2; phase64;
+    clock; glottal; sounding; tone1; tone2; phase64; al;
 }
 
 #ifdef PRANI_F32
@@ -315,6 +328,159 @@ fn crtract_shape(tract, sr, f0, f1, f2, b0, b1, b2) {
     return crtract_place_amps(tract, f0, f1, f2, b0, b1, b2, ny);   # ADR-0013
 }
 
+# ---- svara's and naad's parts out of an Allocator (2.4.2, ADR-0019) ----------------
+#
+# A creature's tract stands on svara's tract and source and on naad's filter, and the
+# constructors of the svara (3.15.0) and the naad (2.3.6) that prani pins only know
+# alloc(). So prani makes the storage of these itself, and svara puts its values into it:
+# svara_tract_restart and svara_glottal_restart leave a tract and a source where a new one
+# starts. svara 3.15.2 and naad 2.3.9 have constructors that take an Allocator, and with
+# those pins these go. tests/allocator.tcyr holds each to what the libraries' own
+# constructors build, word for word.
+#
+# A struct of svara's is zeroed first, and what prani doesn't know in it stays 0: from
+# 3.15.2 on a tract and a source end in a field for their Allocator, and svara reads 0
+# there as "the global heap". Neither asks for memory again here: the tract has its slots
+# for any number of formants from the start, and nothing gives the source a tone.
+#
+# The filter and the source answer the codes that the libraries' own constructors do, and
+# those for a refused allocation when `al` has nothing left. The tract answers prani's:
+# PRANI_ERR_ALLOC, or PRANI_ERR_SVARA for a rate that svara refuses.
+
+# _prani_zeroed_a(al, size) -- `size` bytes of zeros from `al`, or PRANI_ERR_ALLOC.
+fn _prani_zeroed_a(al, size) {
+    var p = prani_alloc_a(al, size);
+    if (p > 0) { memset(p, 0, size); }
+    return p;
+}
+
+# naad's filter_biquad_new, NAAD_ERR_ALLOCATION included.
+#must_use
+fn _prani_biquad_new_a(al, filter_type, sample_rate, frequency, q) {
+    var e = validate_sample_rate(sample_rate);
+    if (naad_is_err(e) == 1) { return e; }
+    e = validate_frequency(frequency, sample_rate);
+    if (naad_is_err(e) == 1) { return e; }
+    if ((f64_le(q, 0) == 1) | (naad_is_finite(q) == 0)) { return NAAD_ERR_INVALID_PARAMETER; }   # f64-ok: naad's units
+    if ((filter_type < NAAD_FILTER_LOWPASS) | (filter_type > NAAD_FILTER_PEAK)) { return NAAD_ERR_INVALID_PARAMETER; }
+    var f = _prani_zeroed_a(al, sizeof(BiquadFilter));
+    if (f < 0) { return NAAD_ERR_ALLOCATION; }
+    BiquadFilter_set_filter_type(f, filter_type);
+    BiquadFilter_set_sample_rate(f, sample_rate);
+    BiquadFilter_set_frequency(f, frequency);
+    BiquadFilter_set_q(f, q);
+    filter_biquad_compute_coefficients(f);   # b0 to a2; the gain and the state stay 0
+    return f;
+}
+
+# svara's smoother at rest. svara_tract_restart gives it its value.
+fn _prani_svara_smooth_a(al, sample_rate) {
+    var s = _prani_zeroed_a(al, sizeof(SvSmoothedParam));
+    if (s < 0) { return s; }
+    SvSmoothedParam_set_alpha(s, svara_smooth_alpha_from_time(SVARA_DEFAULT_SMOOTH_TIME, sample_rate));
+    return s;
+}
+
+# svara's formant filter, with its bank and its DC blocker, silent and without formants.
+fn _prani_svara_filter_a(al, sample_rate) {
+    var f = _prani_zeroed_a(al, sizeof(SvFormantFilter));
+    var bank = _prani_zeroed_a(al, sizeof(SvFormantBank));
+    var slot = _prani_zeroed_a(al, SVARA_MAX_FORMANTS * SV_FSLOT_BYTES);
+    var trig = _prani_zeroed_a(al, SVARA_MAX_FORMANTS * 64);
+    var dc = _prani_zeroed_a(al, sizeof(SvDcBlocker));
+    if ((f < 0) | (bank < 0) | (slot < 0) | (trig < 0) | (dc < 0)) { return PRANI_ERR_ALLOC; }
+    SvFormantBank_set_slot(bank, slot);
+    SvFormantBank_set_trig(bank, trig);
+    # svara_dc_blocker_new's corner, 20 Hz
+    var corner = f64_div(f64_mul(F64_TAU, f64_from(20)), sample_rate);   # f64-ok: svara's units
+    SvDcBlocker_set_alpha(dc, f64_sub(F64_ONE, corner));                 # f64-ok: svara's units
+    SvFormantFilter_set_bank(f, bank);
+    SvFormantFilter_set_dc(f, dc);
+    SvFormantFilter_set_sample_rate(f, sample_rate);
+    return f;
+}
+
+# svara_tract_new, at an f64 sample rate.
+#must_use
+fn _prani_svara_tract_new_a(al, sample_rate) {
+    # What makes svara refuse a rate: its two fixed filters, at 250 and 600 Hz, have to
+    # lie below half of it. Everything else it needs fits any rate above that.
+    var nasal_hz = f64_from(SV_T_NASAL_FREQ_NEUTRAL);                  # f64-ok: svara's units
+    var nasal_q = f64_div(nasal_hz, f64_from(SV_T_NASAL_BW));          # f64-ok: svara's units
+    var chest_hz = f64_from(600);                                      # f64-ok: svara's units
+    var chest_q = f64_div(chest_hz, f64_from(80));                     # f64-ok: svara's units
+    var notch = _prani_biquad_new_a(al, NAAD_FILTER_NOTCH, sample_rate, nasal_hz, nasal_q);
+    var chest = _prani_biquad_new_a(al, NAAD_FILTER_BANDPASS, sample_rate, chest_hz, chest_q);
+    if ((notch == NAAD_ERR_ALLOCATION) | (chest == NAAD_ERR_ALLOCATION)) { return PRANI_ERR_ALLOC; }
+    if ((naad_is_err(notch) == 1) | (naad_is_err(chest) == 1)) { return PRANI_ERR_SVARA; }
+    var self = _prani_zeroed_a(al, sizeof(SvVocalTract));
+    var filter = _prani_svara_filter_a(al, sample_rate);
+    var coupling = _prani_svara_smooth_a(al, sample_rate);
+    var gain = _prani_svara_smooth_a(al, sample_rate);
+    # The formants' record as svara_tract_record_sized makes it when their number first
+    # changes: slots for as many as there can be, of which the vec names those in use.
+    var slots = _prani_zeroed_a(al, SVARA_MAX_FORMANTS * sizeof(SvFormant));
+    var rec = prani_vec_with_capacity_a(al, SVARA_MAX_FORMANTS);
+    if ((self < 0) | (filter < 0) | (coupling < 0) | (gain < 0) | (slots < 0) | (rec < 0)) { return PRANI_ERR_ALLOC; }
+    SvVocalTract_set_filter(self, filter);
+    SvVocalTract_set_nasal_coupling(self, coupling);
+    SvVocalTract_set_nasal_antiformant(self, notch);
+    SvVocalTract_set_subglottal_filter(self, chest);
+    SvVocalTract_set_gain(self, gain);
+    SvVocalTract_set_sample_rate(self, sample_rate);
+    SvVocalTract_set_formants(self, rec);
+    SvVocalTract_set_formant_slots(self, slots);
+    SvVocalTract_set_nasal_place(self, SVARA_NASAL_NEUTRAL);   # what the notch was built for
+    if (svara_is_err(svara_tract_restart(self)) == 1) { return PRANI_ERR_SVARA; }
+    return self;
+}
+
+# svara_glottal_new, at an f64 pitch and rate. SVARA_ERR_COMPUTATION is a refused
+# allocation and nothing else, as from svara's (_prani_from_source).
+#must_use
+fn _prani_svara_glottal_new_a(al, f0, sample_rate) {
+    if (svara_f0_in_range(f0) == 0) { return SVARA_ERR_INVALID_PITCH; }
+    if (naad_is_err(validate_sample_rate(sample_rate)) == 1) { return SVARA_ERR_INVALID_FORMANT; }
+    var self = _prani_zeroed_a(al, sizeof(SvGlottalSource));
+    var rng = _prani_zeroed_a(al, sizeof(SvRng));
+    # naad's white noise: its generator's state, and octaves that only pink noise uses
+    var noise = _prani_zeroed_a(al, sizeof(NoiseGenerator));
+    var noise_state = _prani_zeroed_a(al, 8);
+    var octaves = prani_vec_with_capacity_a(al, NOISE_PINK_OCTAVES);
+    # naad's LFO, a sine with its own generator for sample and hold
+    var lfo = _prani_zeroed_a(al, sizeof(Lfo));
+    var lfo_state = _prani_zeroed_a(al, 8);
+    if ((self < 0) | (rng < 0) | (noise < 0) | (noise_state < 0) | (octaves < 0) | (lfo < 0) | (lfo_state < 0)) {
+        return SVARA_ERR_COMPUTATION;
+    }
+    var i = 0;
+    while (i < NOISE_PINK_OCTAVES) {
+        if (prani_vec_push_a(al, octaves, 0) < 0) { return SVARA_ERR_COMPUTATION; }   # it has the room
+        i = i + 1;
+    }
+    NoiseGenerator_set_noise_type(noise, NOISE_WHITE);
+    NoiseGenerator_set_rng(noise, noise_state);
+    NoiseGenerator_set_pink_octaves(noise, octaves);
+    Lfo_set_shape(lfo, MODULATION_LFO_SINE);
+    Lfo_set_mode(lfo, MODULATION_LFO_BIPOLAR);
+    Lfo_set_sample_rate(lfo, sample_rate);
+    Lfo_set_rng(lfo, lfo_state);
+    SvGlottalSource_set_rng(self, rng);
+    SvGlottalSource_set_aspiration_noise(self, noise);
+    SvGlottalSource_set_vibrato_lfo(self, lfo);
+    SvGlottalSource_set_sample_rate(self, sample_rate);
+    # the settings, and the seeds of the three generators
+    var rc = svara_glottal_restart(self, f0);
+    if (svara_is_err(rc) == 1) { return rc; }
+    return self;
+}
+
+# _prani_from_source(code) -- prani's code for an error from what makes or starts a source.
+fn _prani_from_source(code) {
+    if (code == SVARA_ERR_COMPUTATION) { return PRANI_ERR_ALLOC; }
+    return prani_from_svara(code);
+}
+
 # new(params, sample_rate) -- CreatureTract::new. Configures the svara tract
 # with species-specific formants (F4/F5 estimated at 1.3x/1.5x F3), each kept in
 # band (crtract_in_band), pre-builds a naad bandpass for NoiseOnly species, seeds
@@ -343,14 +509,22 @@ fn crtract_shape(tract, sr, f0, f1, f2, b0, b1, b2) {
 # tract to return.
 #must_use
 fn crtract_new(params, sample_rate) {
+    return crtract_new_a(prani_allocator(), params, sample_rate);
+}
+
+# crtract_new_a -- the same, from the Allocator `al`. The tract keeps it: a render that
+# returns a fresh vec takes it from there (ADR-0019).
+#must_use
+fn crtract_new_a(al, params, sample_rate) {
     # 2.2.0: `params` usually comes from species_params, which can now report a
     # refused allocation; an error passes through rather than being read, and a
     # null is refused (2.2.1).
     if (params <= 0) { return prani_handle_code(params, PRANI_ERR_INVALID_SPECIES); }
-    var tract = svara_tract_new(pr_to64(sample_rate));
-    if (svara_is_err(tract) == 1) {
+    var tract = _prani_svara_tract_new_a(al, pr_to64(sample_rate));
+    if (tract == PRANI_ERR_ALLOC) { return tract; }   # 2.4.2: a refusal is no matter of the rate
+    if (prani_is_err(tract) == 1) {
         prani_log_error("prani: svara vocal tract rejected the sample rate");
-        return prani_from_svara(tract);
+        return tract;
     }
 
     var f0 = SpeciesParams_formant0(params);
@@ -373,7 +547,7 @@ fn crtract_new(params, sample_rate) {
     var noise_filter = 0;
     if (SpeciesParams_apparatus(params) == PRANI_APP_NOISE_ONLY) {
         var nf_q = crtract_q64(f64_from(2), f0, sample_rate);   # f64-ok: naad's Q 2 (ADR-0015)
-        var nf = filter_biquad_new(NAAD_FILTER_BANDPASS, pr_to64(sample_rate), pr_to64(f0), nf_q);
+        var nf = _prani_biquad_new_a(al, NAAD_FILTER_BANDPASS, pr_to64(sample_rate), pr_to64(f0), nf_q);
         # 2.2.0: since naad 2.3.4 a refused allocation inside the constructor comes
         # back as NAAD_ERR_ALLOCATION (naad ADR-0010). That is not the oracle's
         # "this species cannot have a filter" (which surfaces, as before, when the
@@ -382,11 +556,11 @@ fn crtract_new(params, sample_rate) {
         if (prani_is_err(nf) == 0) { noise_filter = nf; }
     }
 
-    var self = prani_alloc(sizeof(CreatureTract));
+    var self = prani_alloc_a(al, sizeof(CreatureTract));
     if (self < 0) { return self; }   # PRANI_ERR_ALLOC (2.2.0)
-    var rng = prani_rng_new(species_params_resonance_seed(params));
+    var rng = prani_rng_new_a(al, species_params_resonance_seed(params));
     if (prani_is_err(rng) == 1) { return rng; }
-    var dcb = dcblocker_new();
+    var dcb = dcblocker_new_a(al);
     if (prani_is_err(dcb) == 1) { return dcb; }
     DcBlocker_set_r(dcb, crtract_pole_at_rate(DcBlocker_r(dcb), sample_rate));   # ADR-0014
     # 2.4.0: the voiced apparatuses' glottal source, made here and not at the first
@@ -395,9 +569,10 @@ fn crtract_new(params, sample_rate) {
     # every render sets its own.
     var glottal = 0;
     if (SpeciesParams_apparatus(params) <= PRANI_APP_SYRINGEAL) {
-        glottal = crtract_glottal_new(pr_from(100), sample_rate, params, 0);
-        if (svara_is_err(glottal) == 1) { return prani_from_svara(glottal); }
+        glottal = crtract_glottal_new_a(al, pr_from(100), sample_rate, params, 0);
+        if (svara_is_err(glottal) == 1) { return _prani_from_source(glottal); }
     }
+    CreatureTract_set_al(self, al);
     CreatureTract_set_tract(self, tract);
     CreatureTract_set_params(self, params);
     CreatureTract_set_rng(self, rng);
@@ -791,7 +966,12 @@ fn crtract_excitation_scale(b, g, q) {
 # source, or svara's negative error code. The caller multiplies every sample by
 # crtract_excitation_scale(b, g).
 fn crtract_glottal_new(clamped_f0, sr, params, pert) {
-    var glottal = svara_glottal_new(pr_to64(clamped_f0), pr_to64(sr));
+    return crtract_glottal_new_a(prani_allocator(), clamped_f0, sr, params, pert);
+}
+
+# crtract_glottal_new_a -- the same, from the Allocator `al` (ADR-0019).
+fn crtract_glottal_new_a(al, clamped_f0, sr, params, pert) {
+    var glottal = _prani_svara_glottal_new_a(al, pr_to64(clamped_f0), pr_to64(sr));
     if (svara_is_err(glottal) == 1) { return glottal; }
     return crtract_glottal_set(glottal, sr, params, pert);
 }
@@ -800,10 +980,11 @@ fn crtract_glottal_new(clamped_f0, sr, params, pert) {
 # first sample: exactly crtract_glottal_new's, in the storage the tract has (2.4.0).
 # svara_glottal_restart (svara 3.15.0) puts a source where a new one starts and
 # allocates nothing. A tract without one, a bee's asked for a laryngeal render, still
-# gets a new source per call. Returns the source, or svara's negative error code.
+# gets a new source per call, from the tract's Allocator. Returns the source, or svara's
+# negative error code.
 fn crtract_glottal_start(self, clamped_f0, sr, params, pert) {
     var glottal = CreatureTract_glottal(self);
-    if (glottal == 0) { return crtract_glottal_new(clamped_f0, sr, params, pert); }
+    if (glottal == 0) { return crtract_glottal_new_a(CreatureTract_al(self), clamped_f0, sr, params, pert); }
     var rc = svara_glottal_restart(glottal, pr_to64(clamped_f0));
     if (svara_is_err(rc) == 1) { return rc; }
     CreatureTract_set_sounding(self, 1);
@@ -876,6 +1057,16 @@ fn crtract_begin(out, num_samples) {
     return prani_vec_reserve(out, num_samples);
 }
 
+# _crtract_begin_for(self, out, num_samples) -- crtract_begin for a render of this tract's.
+# A vec with no buffer at all, as the renders that return a fresh one hand in, gets it from
+# the tract's Allocator (2.4.2, ADR-0019). One with too short a buffer grows in prani's
+# own, because nobody but its owner knows where it came from.
+#must_use
+fn _crtract_begin_for(self, out, num_samples) {
+    if (vec_cap(out) == 0) { return prani_vec_reserve_a(CreatureTract_al(self), out, num_samples); }
+    return crtract_begin(out, num_samples);
+}
+
 # synthesize_laryngeal -- glottal source through the vocal tract (mammals).
 # Returns a vec (heap ptr) on success or a negative PRANI_ERR_* on failure.
 #
@@ -913,12 +1104,12 @@ fn crtract_synthesize_laryngeal_into(self, f0, num_samples, options, out) {
     # non-stationary perturbation: jitter/shimmer scaled by block intensity, and
     # the excitation at the oracle's level (see THE EXCITATION LEVEL above).
     var glottal = crtract_glottal_next(self, clamped_f0, sr, params, pert);
-    if (svara_is_err(glottal) == 1) { return prani_from_svara(glottal); }
+    if (svara_is_err(glottal) == 1) { return _prani_from_source(glottal); }
     var k = crtract_excitation_scale(pr_clamp(SpeciesParams_breathiness(params), 0, PR_ONE),
       crtract_pulse_peak(glottal), crtract_noise_scale(sr));   # ADR-0014
 
     var output = out;
-    var room = crtract_begin(output, num_samples);
+    var room = _crtract_begin_for(self, output, num_samples);
     if (room < 0) { return room; }   # PRANI_ERR_ALLOC (2.2.0)
     if (pr_gt(sub_amp, 0)) {
         # inject subharmonics into excitation before tract filtering, so the
@@ -1003,11 +1194,11 @@ fn crtract_synthesize_syringeal_into(self, f0, num_samples, options, out) {
     if (crtract_pitch_ok(top_f0, sr) == 0) { return PRANI_ERR_INVALID_TRACT; }
 
     var output = out;
-    var room = crtract_begin(output, num_samples);
+    var room = _crtract_begin_for(self, output, num_samples);
     if (room < 0) { return room; }   # PRANI_ERR_ALLOC (2.2.0)
     if (pr_le(clamped_f0, pr_from(2000))) {
         var glottal = crtract_glottal_next(self, clamped_f0, sr, params, pert);
-        if (svara_is_err(glottal) == 1) { return prani_from_svara(glottal); }
+        if (svara_is_err(glottal) == 1) { return _prani_from_source(glottal); }
         var k = crtract_excitation_scale(pr_clamp(SpeciesParams_breathiness(params), 0, PR_ONE),
           crtract_pulse_peak(glottal), crtract_noise_scale(sr));   # ADR-0014
         var i = 0;
@@ -1079,7 +1270,7 @@ fn crtract_synthesize_noise_into(self, num_samples, out) {
         return PRANI_ERR_SYNTHESIS_FAILED;
     }
     var output = out;
-    var room = crtract_begin(output, num_samples);
+    var room = _crtract_begin_for(self, output, num_samples);
     if (room < 0) { return room; }   # PRANI_ERR_ALLOC (2.2.0)
     var rng = CreatureTract_rng(self);
     var q = crtract_noise_scale(CreatureTract_sample_rate(self));   # ADR-0014
@@ -1133,7 +1324,7 @@ fn crtract_synthesize_stridulatory_into(self, f0, num_samples, options, out) {
     var h2_gain = PR_TR_0_3;
     if (crtract_pitch_ok(pr_mul(f0, PR_TWO), sr) == 0) { h2_gain = 0; }
     var output = out;
-    var room = crtract_begin(output, num_samples);
+    var room = _crtract_begin_for(self, output, num_samples);
     if (room < 0) { return room; }   # PRANI_ERR_ALLOC (2.2.0)
 
     if (pr_gt(f0, pr_from(1000))) {
@@ -1246,7 +1437,7 @@ fn crtract_synthesize_vibratile_into(self, f0, num_samples, out) {
     if (crtract_pitch_ok(pr_mul(f0, PR_TWO), sr) == 0) { h2_gain = 0; }
     var mod_rate = pr_mul(f0, PR_TR_0_5);
     var output = out;
-    var room = crtract_begin(output, num_samples);
+    var room = _crtract_begin_for(self, output, num_samples);
     if (room < 0) { return room; }   # PRANI_ERR_ALLOC (2.2.0)
     #ifdef PRANI_F32
     # ADR-0010: the time and the phase in f64.
@@ -1345,10 +1536,17 @@ fn crtract_synthesize_into(self, f0, num_samples, options, out) {
 # The wrappers are NOT deprecated -- a caller that wants a fresh buffer per call
 # should use them. They exist so that a caller in a callback has the choice.
 
+# _crtract_fresh(self) -- an empty vec without a buffer from the tract's Allocator, for the
+# renders below, or a negative PRANI_ERR_*.
+fn _crtract_fresh(self) {
+    if (self <= 0) { return prani_handle_code(self, PRANI_ERR_INVALID_TRACT); }   # ADR-0008
+    return prani_vec_with_capacity_a(CreatureTract_al(self), 0);
+}
+
 # Renders num_samples for this tract's apparatus into a fresh vec; a vec or a negative error.
 #must_use
 fn crtract_synthesize(self, f0, num_samples, options) {
-    var out = prani_vec_with_capacity(0);   # crtract_begin makes the room
+    var out = _crtract_fresh(self);   # _crtract_begin_for makes the room
     if (out < 0) { return out; }   # PRANI_ERR_ALLOC (2.2.0)
     return crtract_synthesize_into(self, f0, num_samples, options, out);
 }
@@ -1356,7 +1554,7 @@ fn crtract_synthesize(self, f0, num_samples, options) {
 # Laryngeal render into a fresh vec; a vec or a negative error.
 #must_use
 fn crtract_synthesize_laryngeal(self, f0, num_samples, options) {
-    var out = prani_vec_with_capacity(0);   # crtract_begin makes the room
+    var out = _crtract_fresh(self);   # _crtract_begin_for makes the room
     if (out < 0) { return out; }   # PRANI_ERR_ALLOC (2.2.0)
     return crtract_synthesize_laryngeal_into(self, f0, num_samples, options, out);
 }
@@ -1364,7 +1562,7 @@ fn crtract_synthesize_laryngeal(self, f0, num_samples, options) {
 # Syringeal render into a fresh vec; a vec or a negative error.
 #must_use
 fn crtract_synthesize_syringeal(self, f0, num_samples, options) {
-    var out = prani_vec_with_capacity(0);   # crtract_begin makes the room
+    var out = _crtract_fresh(self);   # _crtract_begin_for makes the room
     if (out < 0) { return out; }   # PRANI_ERR_ALLOC (2.2.0)
     return crtract_synthesize_syringeal_into(self, f0, num_samples, options, out);
 }
@@ -1372,7 +1570,7 @@ fn crtract_synthesize_syringeal(self, f0, num_samples, options) {
 # Noise-only render into a fresh vec; a vec or a negative error.
 #must_use
 fn crtract_synthesize_noise(self, num_samples) {
-    var out = prani_vec_with_capacity(0);   # crtract_begin makes the room
+    var out = _crtract_fresh(self);   # _crtract_begin_for makes the room
     if (out < 0) { return out; }   # PRANI_ERR_ALLOC (2.2.0)
     return crtract_synthesize_noise_into(self, num_samples, out);
 }
@@ -1380,7 +1578,7 @@ fn crtract_synthesize_noise(self, num_samples) {
 # Stridulatory render into a fresh vec; a vec or a negative error.
 #must_use
 fn crtract_synthesize_stridulatory(self, f0, num_samples, options) {
-    var out = prani_vec_with_capacity(0);   # crtract_begin makes the room
+    var out = _crtract_fresh(self);   # _crtract_begin_for makes the room
     if (out < 0) { return out; }   # PRANI_ERR_ALLOC (2.2.0)
     return crtract_synthesize_stridulatory_into(self, f0, num_samples, options, out);
 }
@@ -1388,7 +1586,7 @@ fn crtract_synthesize_stridulatory(self, f0, num_samples, options) {
 # Vibratile render into a fresh vec; a vec or a negative error.
 #must_use
 fn crtract_synthesize_vibratile(self, f0, num_samples) {
-    var out = prani_vec_with_capacity(0);   # crtract_begin makes the room
+    var out = _crtract_fresh(self);   # _crtract_begin_for makes the room
     if (out < 0) { return out; }   # PRANI_ERR_ALLOC (2.2.0)
     return crtract_synthesize_vibratile_into(self, f0, num_samples, out);
 }
@@ -1396,7 +1594,7 @@ fn crtract_synthesize_vibratile(self, f0, num_samples) {
 # Cat purr render into a fresh vec; a vec or a negative error.
 #must_use
 fn crtract_synthesize_purr(self, num_samples, purr_f0) {
-    var out = prani_vec_with_capacity(0);   # crtract_begin makes the room
+    var out = _crtract_fresh(self);   # _crtract_begin_for makes the room
     if (out < 0) { return out; }   # PRANI_ERR_ALLOC (2.2.0)
     return crtract_synthesize_purr_into(self, num_samples, purr_f0, out);
 }
@@ -1438,7 +1636,7 @@ fn crtract_synthesize_purr_into(self, num_samples, purr_f0, out) {
     var inc64 = f64_div(pr_to64(purr_f0), pr_to64(sr));
     #endif
     var output = out;
-    var room = crtract_begin(output, num_samples);
+    var room = _crtract_begin_for(self, output, num_samples);
     if (room < 0) { return room; }   # PRANI_ERR_ALLOC (2.2.0)
     var i = 0;
     while (i < num_samples) {

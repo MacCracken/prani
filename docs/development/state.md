@@ -5,7 +5,17 @@
 
 ## Version
 
-**2.4.1** — three repairs to how prani sounds, from the first time its animals were heard,
+**2.4.2** — the memory of a call comes from where the host says. Every constructor has a form
+that takes an Allocator, `..._a(al, ...)`, and an object takes from it what it needs later
+([ADR-0019](../adr/0019-constructors-take-an-allocator.md)). kiran asked for it: a program
+that has started a thread can't lead `alloc` elsewhere any more, and each howl left 8 kB
+behind. prani makes the storage of svara's tract and source itself for it, so a refused
+allocation anywhere in a tract is `PRANI_ERR_ALLOC`, where svara ended the process at 18 of
+29. No sample changed, in either format.
+**4620 assertions / 24 suites, in each format.** Consumers need **cyrius 6.7.23
+or later**, in either format. Audit exit 0, and both builds are warning-free.
+
+On top of **2.4.1** — three repairs to how prani sounds, from the first time its animals were heard,
 in kiran. A voice goes on from block to block, where its source, what rang in its mouth and
 a bird's two tones began anew every 20 ms
 ([ADR-0016](../adr/0016-a-voice-goes-on-from-block-to-block.md)). All voices are at one
@@ -148,8 +158,8 @@ oracle at `2.0.3`.
 
 ## Tests
 
-`cyrius audit` is green end to end as of 2.4.1: fmt · lint · docs · tests · bench,
-**exit 0**. 23 suites / **2940 assertions, in each format** (770 at 2.0.3;
+`cyrius audit` is green end to end as of 2.4.2: fmt · lint · docs · tests · bench,
+**exit 0**. 24 suites / **4620 assertions, in each format** (770 at 2.0.3;
 2.0.4 added 430 closing the parity shortfalls — see
 [`rust-test-parity.md`](rust-test-parity.md)), plus the decoders' fuzz harness,
 `tests/prani.fcyr` (2.2.1). Measured with `for t in tests/*.tcyr; do cyrius test $t;
@@ -173,12 +183,19 @@ the tree before it (the memory-safety groups crash the process there). Every gro
 carries controls so it cannot pass vacuously. It also holds the two allocation
 budgets, measured with `alloc_used()` rather than asserted as wall-clock.
 
-`tests/allocrefused.tcyr` (2.2.0, **192** assertions at 2.4.0) is the allocation contract's
+`tests/allocrefused.tcyr` (2.2.0, **185** assertions at 2.4.2) is the allocation contract's
 proof. It redefines `prani_alloc_raw` to refuse each of prani's own requests in
 every public path, singly and from then on, and requires exactly `PRANI_ERR_ALLOC`
-back. It redefines the stdlib `alloc` too, to reach naad's reporting constructors
-in measured windows. Eight mutants each fail it (CHANGELOG 2.2.0, *Verified*).
+back. It redefines the stdlib `alloc` too, and refuses there each request that a whole
+tract makes, so one that went past prani's allocator would be found. Eight mutants each fail it (CHANGELOG 2.2.0, *Verified*).
 `scripts/check-alloc.sh` (CI) keeps every allocation where the suite can see it.
+
+`tests/allocator.tcyr` (2.4.2, 1,687 assertions) runs every form that takes an Allocator against
+the one without `_a`, out of an Allocator whose bytes arrive full of 0x41: the same bits, for
+every call of every species, nothing taken from `alloc`, and `PRANI_ERR_ALLOC` for each request
+refused, alone and with all after it. Then two threads make a wolf howl at once, each in an arena
+of its own. Its first groups hold the tract, the source and the filter that prani builds to
+svara's and naad's own, word for word.
 
 `tests/layers.tcyr` (2.2.1, 45 assertions) pins the RMS of 15 renders to a relative
 1e-9 in the f64 build (1e-6 in f32): every synthesis layer past the tract. A level move

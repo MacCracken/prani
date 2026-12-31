@@ -20,6 +20,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > The path changed at 2.0.0 because the port created `rust-old/` by moving the
 > Rust aside, so the era decides which form resolves.
 
+## [2.4.2] - 2026-12-31 - calls in the memory of the caller
+
+Patch release: every constructor takes an `Allocator`, so the memory of a call can come back,
+also in a program that has started threads. That closes the issue kiran filed. **No sample
+changes, in either format**, nothing is renamed or takes other arguments, and no dependency
+moves: cyrius 6.7.24, svara 3.15.0, naad 2.3.6, hisab 3.6.0, goonj 2.4.0.
+**4,620 assertions / 24 suites, in each format.**
+
+### Added
+
+- **`..._a(al, ...)` beside every constructor**
+  ([ADR-0019](docs/adr/0019-constructors-take-an-allocator.md),
+  [issue](docs/development/issues/2026-12-31-constructors-that-take-an-allocator.md)). All an
+  object needs comes from the Allocator `al`, then and later, and comes back when that is reset.
+  `alloc()` keeps everything until the program ends, and `alloc_push`, which can lead it
+  elsewhere, refuses for good once a thread has started: each howl in kiran then left 8 kB
+  behind. The names without `_a` pass `prani_allocator()`.
+  - voices and calls: `crvoice_new_a`, `crvoice_clone_params_a`, `stream_new_a`, `stream_plan_a`,
+    `species_params_a`, `species_params_make_a`, `species_bout_template_a`,
+    `sequence_call_bout_new_a`, `sequence_call_element_new_a`, `sequence_call_phrase_new_a`,
+    `prani_intent_modifiers_a`, `prani_intent_modifiers_make_a`
+  - presets: `preset_make_a`, `preset_build_a`, `preset_all_a`, `preset_all_push_a`, and
+    `preset_alpha_wolf_a`, `_wolf_pup_a`, `_house_cat_a`, `_kitten_a`, `_male_lion_a`,
+    `_ancient_dragon_a`, `_young_dragon_a`, `_bald_eagle_a`, `_raven_a`, `_field_cricket_a`,
+    `_alligator_a`
+  - fatigue: `fatigue_new_a`, `fatigue_modifiers_a`, `fatigue_modifiers_make_a`
+  - tracts: `crtract_new_a`, `crtract_options_new_a`, `crtract_options_default_a`,
+    `crtract_glottal_new_a`, `dcblocker_new_a`, `prani_rng_new_a`
+  - contours: `crvoice_pitch_contour_a`, `crvoice_formant_transition_contour_a`,
+    `crvoice_formant_transition_at_a`, and the helpers that fill them
+  - the funnel: `prani_alloc_a`, `prani_vec_new_a`, `prani_vec_with_capacity_a`,
+    `prani_vec_reserve_a`, `prani_vec_push_a`, `prani_vec_push_zeros_a`, `prani_vec_extend_a`
+- **A voice, a stream and a tract keep their Allocator** in a new last field, `al`. What
+  `crvoice_vocalize`, a bout, a phrase and a chorus return comes from the voice's,
+  `stream_next_block`'s vecs from the stream's, and a tract's fresh renders from the tract's.
+- `tests/allocator.tcyr`, 1,687 assertions. Every call of every species is made as kiran makes it,
+  out of bytes that arrive full of 0x41, while `alloc_used()` stands still, and has the bits of the
+  forms without `_a`. Each request is refused in turn, alone and with all after it. Then two
+  threads make a wolf howl forty times each at once, each in an arena of its own.
+
+### Fixed
+
+- **Running out of memory while a tract is made is `PRANI_ERR_ALLOC`**, whichever of its
+  allocations is refused. Of a wolf's 29, svara ended the process at 18, 8 came back as
+  `PRANI_ERR_SVARA`, and only the 3 of prani's own as this. There are 24 now. That closes the
+  roadmap item that waited for svara.
+
+### Changed
+
+- **prani makes the storage of svara's tract and source, and of naad's filter, itself**, because
+  the constructors of the svara and the naad that it pins only know `alloc()`. svara still puts
+  the values in (`svara_tract_restart`, `svara_glottal_restart`). The suite holds each to the
+  libraries' own, word for word. svara 3.15.2 and naad 2.3.9 have such constructors, and with those
+  pins the copies go.
+- `scripts/check-alloc.sh` knows the forms with an Allocator.
+- `tests/allocrefused.tcyr` refuses every request of a wolf's, a snake's and a bee's tract, where it
+  refused naad's in measured windows and expected `PRANI_ERR_SVARA` for those in the source.
+- The tests take `thread` from the stdlib, through `[test] stdlib`. The library and its bundle don't.
+
+### Verified
+
+- **No sample changes.** 3,547 calls of 2.4.1 and of this one give the same bits, 19,686,924 samples in
+  f64 and 19,687,011 in f32, and the same 966 are refused: every species with every vocalization and intent, whole and in pieces, and
+  tracts, presets, bouts, phrases, choruses and a tract through JSON. Built with svara 3.15.2 and naad
+  2.3.9 instead of the pinned ones, both give the same bits again.
+- 24 suites in each format on x86_64 and in f64 on aarch64 under qemu, with `tests/allocator.tcyr` there in
+  f32 as well and in f64 on Windows under wine. `cyrius fuzz`, the examples in both formats and
+  `cyrius audit` pass, and the build prints no warning.
+- `tests/allocator.tcyr` refuses 14,874 requests. It was tried on 329 copies of prani with one use or check
+  of an Allocator undone in each. 214 make it fail. In 67 the vec has its room already, so the wrong
+  Allocator is asked for nothing, and 48 leave out a line that a form and its plain name share, which is
+  for the other suites to find.
+- A short howl takes as long as before, within 2%: `wolf_howl_0.05s@8k` 241 µs in 2.4.1 and 244 µs now,
+  the mean of three alternating runs at a load of 1.0.
+- **What still takes the global heap**: `emotion_*`, `spatial`, the bridge's perturbation, the FFI's
+  handles, and everything read from or written to JSON.
+
 ## [2.4.1] - 2026-12-30 - a voice that goes on, at one level, in a stream of the whole call
 
 Patch release: three repairs to how prani sounds, found when its animals were first let

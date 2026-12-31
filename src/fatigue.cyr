@@ -174,7 +174,13 @@ struct FatigueState {
 # new() -- fresh (non-fatigued) state. Also serves as Default::default().
 #must_use
 fn fatigue_new() {
-    var self = prani_alloc(sizeof(FatigueState));
+    return fatigue_new_a(prani_allocator());
+}
+
+# fatigue_new_a -- the same, from the Allocator `al` (ADR-0019).
+#must_use
+fn fatigue_new_a(al) {
+    var self = prani_alloc_a(al, sizeof(FatigueState));
     if (self < 0) { return self; }   # PRANI_ERR_ALLOC (2.2.0)
     FatigueState_set_fatigue(self, 0);
     FatigueState_set_alarm_habituation(self, 0);
@@ -388,6 +394,12 @@ struct FatigueModifiers {
 # prani did not write -- record_call and rest now refuse to create one.
 #must_use
 fn fatigue_modifiers_make(pitch_offset, breathiness_delta, amplitude_scale, jitter_scale) {
+    return fatigue_modifiers_make_a(prani_allocator(), pitch_offset, breathiness_delta, amplitude_scale, jitter_scale);
+}
+
+# fatigue_modifiers_make_a -- the same, from the Allocator `al` (ADR-0019).
+#must_use
+fn fatigue_modifiers_make_a(al, pitch_offset, breathiness_delta, amplitude_scale, jitter_scale) {
     var ok = prani_finite2(pitch_offset, breathiness_delta);
     if (ok == 1) { ok = prani_finite2(amplitude_scale, jitter_scale); }
     # 2.2.0: refused, now that the constructor can report it. Through 2.1.2 the
@@ -397,7 +409,7 @@ fn fatigue_modifiers_make(pitch_offset, breathiness_delta, amplitude_scale, jitt
         return PRANI_ERR_INVALID_VOCALIZATION;
     }
 
-    var m = prani_alloc(sizeof(FatigueModifiers));
+    var m = prani_alloc_a(al, sizeof(FatigueModifiers));
     if (m < 0) { return m; }   # PRANI_ERR_ALLOC (2.2.0)
     FatigueModifiers_set_pitch_offset(m, pitch_offset);
     FatigueModifiers_set_breathiness_delta(m, breathiness_delta);
@@ -438,8 +450,14 @@ fn fatigue_modifiers_into(self, out) {
 #   jitter_scale      = 1 + fatigue * 1.5
 #must_use
 fn fatigue_modifiers(self) {
+    return fatigue_modifiers_a(prani_allocator(), self);
+}
+
+# fatigue_modifiers_a -- the same, from the Allocator `al` (ADR-0019).
+#must_use
+fn fatigue_modifiers_a(al, self) {
     if (self <= 0) { return prani_handle_code(self, PRANI_ERR_INVALID_VOCALIZATION); }   # ADR-0008
-    var out = prani_alloc(sizeof(FatigueModifiers));
+    var out = prani_alloc_a(al, sizeof(FatigueModifiers));
     if (out < 0) { return out; }   # PRANI_ERR_ALLOC (2.2.0)
     return fatigue_modifiers_into(self, out);
 }

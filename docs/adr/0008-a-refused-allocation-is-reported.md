@@ -1,6 +1,6 @@
 # 0008 — A refused allocation is reported
 
-**Status**: Accepted
+**Status**: Accepted, extended by [0019](0019-constructors-take-an-allocator.md)
 **Date**: 2026-11-17
 
 ## Context

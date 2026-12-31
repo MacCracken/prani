@@ -142,7 +142,11 @@ benchmark warning below.
   `scripts/check-alloc.sh` fails CI on either. A new allocating path also needs a
   case in `tests/allocrefused.tcyr`. **When a length is known, take its room first**:
   a buffer that grows by doubling leaves every size it passed through in an arena
-  that frees nothing.
+  that frees nothing. **A constructor's code is in its form with an Allocator**,
+  `x_new_a(al, ...)`, which takes everything from `al` through the same helpers with
+  `_a`; `x_new` calls it with `prani_allocator()`. What an object takes later comes from
+  its field `al`. Both forms go into `tests/allocator.tcyr`
+  ([ADR-0019](docs/adr/0019-constructors-take-an-allocator.md)).
 - **Structured logging via `src/logging.cyr`** (`prani_log_info` / `_warn` /
   `_error` / `_debug` / `_fatal`, sakshi-backed) — never a raw write.
 - **Float literals**: integers via `f64_from(n)`; non-integers as a module-top

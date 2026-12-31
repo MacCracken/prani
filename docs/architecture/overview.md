@@ -17,7 +17,8 @@ primitives; `lib.rs` had no logic.
 ```text
 prani/ src/
   L0  error.cyr        — PRANI_ERR_* codes, prani_from_svara, tolerances, is_finite,
-                         the allocation funnel (prani_alloc and the prani_vec_* helpers, ADR-0008)
+                         the allocation funnel (prani_alloc and the prani_vec_* helpers, ADR-0008,
+                         and their forms with an Allocator, ADR-0019)
       logging.cyr      — prani_log_* wrappers over sakshi (the `tracing` replacement)
       rng.cyr          — PrRng: PCG32 PRNG (stochastic synthesis)
       dsp.cyr          — DcBlocker (applied to every synthesis buffer)

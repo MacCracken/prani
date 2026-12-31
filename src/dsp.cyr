@@ -112,7 +112,13 @@ struct DcBlocker {
 # new() -- zeroed state, standard pole radius.
 #must_use
 fn dcblocker_new() {
-    var b = prani_alloc(sizeof(DcBlocker));
+    return dcblocker_new_a(prani_allocator());
+}
+
+# dcblocker_new_a -- the same, from the Allocator `al` (ADR-0019).
+#must_use
+fn dcblocker_new_a(al) {
+    var b = prani_alloc_a(al, sizeof(DcBlocker));
     if (b < 0) { return b; }   # PRANI_ERR_ALLOC (2.2.0)
     DcBlocker_set_x_prev(b, 0);
     DcBlocker_set_y_prev(b, 0);
@@ -207,14 +213,19 @@ fn dcblocker_reset(b) {
 # code rather than a vec, is F1's class, not an input range: all three call
 # sites check prani_is_err before extending.)
 fn prani_vec_extend(dst, src) {
+    return prani_vec_extend_a(prani_allocator(), dst, src);
+}
+
+# prani_vec_extend_a -- the same, from the Allocator `al` (ADR-0019).
+fn prani_vec_extend_a(al, dst, src) {
     if (dst <= 0) { return prani_handle_code(dst, PRANI_ERR_INVALID_VOCALIZATION); }   # ADR-0008
     if (src <= 0) { return prani_handle_code(src, PRANI_ERR_INVALID_VOCALIZATION); }   # ADR-0008
     var n = vec_len(src);
-    var rc = prani_vec_reserve(dst, n);   # 2.4.0: at most one grow, before the first copy
+    var rc = prani_vec_reserve_a(al, dst, n);   # 2.4.0: at most one grow, before the first copy
     if (rc < 0) { return rc; }
     var i = 0;
     while (i < n) {
-        if (prani_vec_push(dst, vec_get(src, i)) < 0) { return PRANI_ERR_ALLOC; }
+        if (prani_vec_push_a(al, dst, vec_get(src, i)) < 0) { return PRANI_ERR_ALLOC; }
         i = i + 1;
     }
     return 0;
@@ -267,13 +278,18 @@ fn prani_vec_scale(v, k) {
 # caller's output changes for ANY input: only the returned code moves, from 0 to
 # a negative, on counts that were already broken. Every call site checks it.
 fn prani_vec_push_zeros(v, n) {
+    return prani_vec_push_zeros_a(prani_allocator(), v, n);
+}
+
+# prani_vec_push_zeros_a -- the same, from the Allocator `al` (ADR-0019).
+fn prani_vec_push_zeros_a(al, v, n) {
     # 2.4.0: prani_vec_reserve makes the three checks (the handle, n, len + n) and at
     # most one grow, before the first push.
-    var rc = prani_vec_reserve(v, n);
+    var rc = prani_vec_reserve_a(al, v, n);
     if (rc < 0) { return rc; }
     var i = 0;
     while (i < n) {
-        if (prani_vec_push(v, 0) < 0) { return PRANI_ERR_ALLOC; }
+        if (prani_vec_push_a(al, v, 0) < 0) { return PRANI_ERR_ALLOC; }
         i = i + 1;
     }
     return 0;

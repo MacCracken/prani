@@ -1,0 +1,136 @@
+# sync_macos.cyr — macOS backend for lib/sync.cyr (do not include directly).
+#
+# v6.5.44 (band J phase 2): a BLOCKING 3-state lock over Darwin's `__ulock`, replacing the
+# 2-state busy-wait spinlock this file carried since v6.5.11. Same state machine as the Linux
+# futex lock in lib/sync.cyr (0 free · 1 held-no-waiters · 2 held-with-waiters), so the
+# uncontended path is still one CAS and no syscall.
+#
+# ⚠ THE OLD HEADER'S PREMISE EXPIRED AND SAYING SO IS THE POINT. It read "macOS exposes no
+# futex/__ulock/os_unfair_lock primitive through cyrius today (the Mach-O backend doesn't route
+# them) ... a blocking macOS lock is a follow-on once the backend routes a Darwin sync syscall".
+# v6.5.43 routed `__ulock_wait` 1515->515 and `__ulock_wake` 1516->516 on BOTH Mach-O backends,
+# which is exactly the precondition that sentence named. A stale "not possible yet" comment is
+# how a capability stays unbuilt after it became buildable.
+#
+# ⛔ FOUR WAYS __ulock DIFFERS FROM futex. Each was MEASURED on real ecb (arm64, macOS 26.6.2)
+# and ach (Intel, macOS 13.7.8); each would silently break a futex transliteration:
+#
+#   1. ARGUMENT ORDER IS SWAPPED. futex is syscall(n, ADDR, op, val, ...) but __ulock is
+#      (OPERATION, ADDR, value, timeout_us). Keeping futex's order passes the cell pointer as
+#      an operation code and the operation as an address — which does not fault, it just never
+#      parks, silently degrading this back into a spin.
+#   2. SUCCESS RETURNS A POSITIVE NUMBER — the count of OTHER threads still parked on the
+#      address. So the error test is `r < 0`, never `r != 0`.
+#   3. A VALUE MISMATCH RETURNS 0 IMMEDIATELY, not -EAGAIN. Any retry loop written from futex
+#      habit that special-cases EAGAIN handles the common race wrongly. Harmless here because
+#      the CAS in the loop condition is the real predicate.
+#   4. `__ulock_wake` WITH NOBODY PARKED RETURNS -ENOENT (-2). That is the normal, expected
+#      outcome of the unlock race and must be ignored, not treated as failure.
+#
+# ⚠ UL_COMPARE_AND_WAIT (operation 1) compares only the LOW 32 BITS at the address (measured: a
+# cell holding 0xDEADBEEF00000002 parks against value=2). The cell here only ever holds 0/1/2,
+# so this is safe — but a future 64-bit cell would need operation 5 (UL_COMPARE_AND_WAIT64).
+#
+# ⚠ __ulock_wait can return EFAULT/EINTR transiently under memory pressure and libpthread itself
+# retries on it. This loop therefore never treats a negative return as fatal: the CAS in the
+# `while` is the predicate, and a failed wait simply re-tests it.
+#
+# MUTEX_SIZE (8) comes from the parent lib/sync.cyr and is UNCHANGED, so this is not a heap
+# layout change and needs no two-step bootstrap. atomic_cas/atomic_fence/atomic_store come from
+# lib/atomic.cyr; sys_ulock_wait/sys_ulock_wake from the macOS syscall peer (v6.5.43);
+# clock_now_ns (mutex_timedlock's deadline) from lib/chrono.cyr, which lib/sync.cyr includes.
+
+# Allocate an unlocked mutex: an 8-byte cell holding the 0/1/2 state.
+fn mutex_new(): i64 {
+    alloc_init();
+    var m = alloc(MUTEX_SIZE);
+    if (m == 0) { return 0; }
+    store64(m, 0);
+    return m;
+}
+
+# Blocking acquire. Uncontended: one CAS, no syscall.
+fn mutex_lock(m): i64 {
+    # Fast path — free -> held-without-waiters.
+    if (atomic_cas(m, 0, 1) == 1) {
+        atomic_fence();   # acquire barrier
+        return 0;
+    }
+    _mutex_wait(m, 0, 0);
+    return 0;
+}
+
+# Non-blocking acquire: 1 when it took the lock, 0 when it is held. One CAS, never a syscall.
+fn mutex_trylock(m): i64 {
+    if (atomic_cas(m, 0, 1) == 1) {
+        atomic_fence();   # acquire barrier
+        return 1;
+    }
+    return 0;
+}
+
+# Acquire by `deadline_ns` (absolute, clock_now_ns): 1 when taken, 0 when the deadline passed
+# first. Uncontended it is mutex_trylock's one CAS. CHANGELOG [6.7.21]
+fn mutex_timedlock(m, deadline_ns): i64 {
+    if (atomic_cas(m, 0, 1) == 1) {
+        atomic_fence();   # acquire barrier
+        return 1;
+    }
+    return _mutex_wait(m, 1, deadline_ns);
+}
+
+# Nanoseconds left -> __ulock_wait's timeout: whole microseconds rounded UP, in [1, 0xFFFFFFFF].
+# It is a u32, and 0 means "block for ever" there, hence the floor of 1; a longer wait is cut at
+# ~71 minutes and the caller's loop parks again.
+fn _mutex_ulock_us(left): i64 {
+    if (left >= 4294967295000) { return 4294967295; }
+    var us = (left + 999) / 1000;
+    if (us < 1) { return 1; }
+    return us;
+}
+
+# The contended acquire, shared by mutex_lock (timed 0: no deadline) and mutex_timedlock: 1 once
+# the lock is taken, 0 when `deadline` passed first. lib/sync.cyr's Linux _mutex_wait over
+# __ulock: announce ourselves by moving the cell to 2, then park on 2. __ulock's timeout is
+# relative, so it is recomputed from the deadline on every pass; the deadline is compared, never
+# subtracted first (INT64_MIN cannot wrap into a long wait). A waiter that parked and then gives
+# up leaves the cell at 2 or takes it — lib/sync.cyr's header, the ⚠ timed waiter.
+fn _mutex_wait(m, timed, deadline): i64 {
+    var us = 0;                 # 0 = block for ever
+    var parked = 0;
+    while (atomic_cas(m, 0, 2) == 0) {
+        var expired = 0;
+        if (timed == 1) {
+            var now = clock_now_ns();
+            if (deadline <= now) {
+                if (parked == 0) { return 0; }    # took no wake: a plain trylock's answer
+                expired = 1;
+            }
+            if (expired == 0) { us = _mutex_ulock_us(deadline - now); }
+        }
+        if (expired == 0) {
+            sys_ulock_wait(1, m, 2, us);    # UL_COMPARE_AND_WAIT; -ETIMEDOUT just re-tests
+            parked = 1;
+        }
+        # If the cell is held-WITHOUT-waiters, upgrade it to 2 before parking again —
+        # otherwise the holder's unlock takes the no-syscall path and never wakes us.
+        atomic_cas(m, 1, 2);
+        if (expired == 1 && atomic_load(m) == 2) { return 0; }
+    }
+    atomic_fence();   # acquire barrier
+    return 1;
+}
+
+# Release. Syscalls ONLY when the cell says a waiter may be parked.
+fn mutex_unlock(m): i64 {
+    atomic_fence();   # release barrier
+    # A successful 1->0 proves the pre-value was 1: held, and nobody announced themselves.
+    # Nothing to wake, so return without entering the kernel.
+    if (atomic_cas(m, 1, 0) == 1) { return 0; }
+    # Otherwise the cell is 2 (a waiter announced itself). Clear it and wake exactly one;
+    # whoever wins re-acquires AS 2, so any remaining waiters stay reachable. A -ENOENT here
+    # is the normal "the waiter gave up in the race window" outcome — see note 4 above.
+    atomic_store(m, 0);
+    sys_ulock_wake(1, m, 0);
+    return 0;
+}

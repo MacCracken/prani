@@ -61,7 +61,13 @@ fn prani_rng_next_u32(self) {
 # new(seed) -- PCG32 seeding (prani's exact sequence). Calls next_u32 twice.
 #must_use
 fn prani_rng_new(seed) {
-    var self = prani_alloc(sizeof(PrRng));
+    return prani_rng_new_a(prani_allocator(), seed);
+}
+
+# prani_rng_new_a -- the same, from the Allocator `al` (ADR-0019).
+#must_use
+fn prani_rng_new_a(al, seed) {
+    var self = prani_alloc_a(al, sizeof(PrRng));
     if (self < 0) { return self; }   # PRANI_ERR_ALLOC (2.2.0)
     return prani_rng_seed(self, seed);
 }

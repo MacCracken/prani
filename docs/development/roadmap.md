@@ -34,15 +34,16 @@
       `prani_ffi_stream_last_error`) would meet threading, callback timing and lifetime
       across frames. 2.0.6's `docs/examples/streaming.cyr` stands in for the lifecycle;
       an example is not a host. **Blocked on kiran and joshua porting up the stack.**
-- [ ] ⛔ **svara's own allocations stop at the null page.** prani reports every
-      refusal of its own allocations (ADR-0008), and what svara reports it passes on.
-      A refusal of one of svara's own fixed-size allocations ends the process inside
-      svara, by its ADR-0009. Since 2.4.0 only construction is exposed: `crtract_new`
-      makes a wolf's 29 allocations, and refusing each in turn on svara 3.15.0 comes
-      back as an error 11 times and ends the process 18 times. A block of a render, and
-      a stream fill, allocate nothing of svara's. **Blocked on svara reporting more.**
-      When it does, pass the codes on, and add the windows to
-      `tests/allocrefused.tcyr`'s naad section.
+- [ ] ⛔ **svara's tract and source from svara.** `src/tract.cyr` makes the storage of
+      both, and naad's filter, itself, because the constructors of svara 3.15.0 and naad
+      2.3.6 know no Allocator ([ADR-0019](../adr/0019-constructors-take-an-allocator.md)).
+      svara 3.15.2 has `svara_tract_new_a` and `svara_glottal_new_a`, and naad 2.3.9
+      `filter_biquad_new_a`. When the pins move there, call those, drop the four
+      `_prani_svara_*` and `_prani_biquad_new_a`, and the first groups of
+      `tests/allocator.tcyr` with them. **Blocked on the pins, which move together.**
+- [ ] **An Allocator for the rest.** `emotion_*`, `spatial`, the bridge's perturbation,
+      the FFI and the JSON decoders still take the global heap. Waits for a host that
+      asks.
 - [ ] ⛔ **The derive-generated decoders accept `05`.** `#derive(Serialize)` is the
       compiler's, so `PrRng`, `DcBlocker`, the fatigue and emotion types,
       `IntentModifiers`, `SpeciesParams`, `CallElement` and `CallBout` read a number

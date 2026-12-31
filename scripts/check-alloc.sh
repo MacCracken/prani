@@ -4,7 +4,7 @@
 # ADR-0008: prani reports a refused allocation as PRANI_ERR_ALLOC, and it can only
 # do that for allocations made through the five helpers in src/error.cyr
 # (prani_alloc, prani_vec_new, prani_vec_with_capacity, prani_vec_reserve,
-# prani_vec_push). A raw `alloc` returns 0, which the caller stores through; a raw
+# prani_vec_push) and their forms with an Allocator, `..._a` (2.4.2, ADR-0019). A raw `alloc` returns 0, which the caller stores through; a raw
 # `vec_new` or `vec_with_capacity` returns 0, which the caller uses as a vec; a raw
 # `vec_push` exits the process on a refused grow. tests/allocrefused.tcyr
 # proves the helpers' callers report -- but only for the allocations it can see,
@@ -18,9 +18,10 @@
 # `(` opening the next, and `&name` (a pointer to it, for fncall). Through 2.2.0 the
 # gate matched only `name(` on one line, and the other three compiled and ran
 # clean past it (audit D4, 2026-11-17). Comment text is ignored. In src/error.cyr
-# five may each appear once, in their helper: prani_alloc_raw's alloc(size),
-# prani_vec_new's vec_new_a, prani_vec_with_capacity's vec_with_capacity_a,
-# prani_vec_reserve's vec_reserve_a and prani_vec_push's vec_push_a.
+# six may each appear once, in their helper: prani_alloc_raw's alloc(size),
+# prani_alloc_a's alloc_via, prani_vec_new_a's vec_new_a, prani_vec_with_capacity_a's
+# vec_with_capacity_a, prani_vec_reserve_a's vec_reserve_a and prani_vec_push_a's
+# vec_push_a.
 #
 # Usage: sh scripts/check-alloc.sh   (from anywhere; exit 0 clean, 1 with a list)
 set -eu
@@ -49,10 +50,11 @@ hits() {
 # whole line of a helper call was exempt, so `vec_new_a(prani_allocator()); var s =
 # alloc(4096);` on one line passed).
 HELPERS='alloc\(size\)
-vec_new_a\(prani_allocator\(\)\)
-vec_with_capacity_a\(prani_allocator\(\), n\)
-vec_reserve_a\(prani_allocator\(\), v, room - vec_len\(v\)\)
-vec_push_a\(prani_allocator\(\), v, x\)'
+alloc_via\(al, size\)
+vec_new_a\(al\)
+vec_with_capacity_a\(al, n\)
+vec_reserve_a\(al, v, room - vec_len\(v\)\)
+vec_push_a\(al, v, x\)'
 
 # scan -- hits' matcher, over code on stdin.
 scan() {
